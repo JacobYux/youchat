@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from youchat.common import HubClient, HubError
 from youchat.runner import EXTRA_PATH, _agy_transcript_incomplete
-from youchat.sessions import HOME, SESSION_ARG_RE, claude_running, codex_recent_thread_ids, lsof_session_ids
+from youchat.sessions import HOME, SESSION_ARG_RE, claude_running, codex_resume_ids, process_session_ids
 
 HEAVY_KINDS = {"task", "handoff", "review_request", "review"}
 NON_INTERACTIVE_AGY = {"-p", "--print", "mcp", "--help", "-h", "--version", "-v"}
@@ -225,47 +225,38 @@ def _copy_winsize(src_fd: int, dst_fd: int) -> None:
         pass
 
 
-def _resolve_identity(hub: HubClient, pid: int, cli_kind: str, args: List[str],
-                      cur_agent: str, cur_sid: str, started_at: float = 0.0) -> Tuple[str, str, bool]:
-    sids: List[str] = []
-    for u in SESSION_ARG_RE.findall(" ".join(args)):
-        if u not in sids:
-            sids.append(u)
-    if cli_kind == "claude":
-        csid = claude_running().get(pid)
-        if csid and csid not in sids:
-            sids.append(csid)
-    for u in lsof_session_ids([pid]):
-        if u not in sids:
-            sids.append(u)
-    if cli_kind == "codex" and not sids and not cur_sid:
-        for u in codex_recent_thread_ids(since_ts=max(0.0, started_at - 2.0), limit=1):
-            if u not in sids:
-                sids.append(u)
-    if cur_sid and cur_sid not in sids:
-        sids.append(cur_sid)
-    agent = os.environ.get("YOUCHAT_NAME") or cur_agent or ""
-    sid = sids[0] if sids else cur_sid
+def _resolve_identity(hub: HubClient, pid: int, cli_kind: str, args: List[str]) -> Tuple[str, str, bool]:
+    if cli_kind == "codex":
+        argument_ids = codex_resume_ids(args)
+    else:
+        argument_ids = SESSION_ARG_RE.findall(" ".join(args))
+    registry_id = claude_running().get(pid, "") if cli_kind == "claude" else ""
+    sids = process_session_ids(pid, argument_ids, registry_id)
+    if len(sids) > 1:
+        return "", "", False
+    sid = next(iter(sids), "")
+    agent = os.environ.get("YOUCHAT_NAME") or ""
     boost = False
     try:
-        if sids and not os.environ.get("YOUCHAT_NAME"):
-            who = hub.call("whois_session", {"session_ids": sids}, timeout=5)
-            if who.get("agent"):
-                agent = who["agent"]
-                sid = who.get("session_id") or sid
+        if sid:
+            who = hub.call("whois_session", {"session_ids": [sid]}, timeout=5)
+            owner = who.get("agent")
+            if agent and who.get("team") and owner != agent:
+                return "", "", False
+            agent = agent or owner or ""
         if agent:
             for t in hub.call("teams", timeout=5):
                 for m in t.get("members") or []:
                     if m.get("agent") == agent:
-                        if not sid and m.get("session_id"):
-                            sid = m["session_id"]
+                        if m.get("session_id") and sid != m["session_id"]:
+                            return "", "", False
                         elif sid and not m.get("session_id"):
                             hub.call("bind_session", {"agent": agent, "session_id": sid}, timeout=5)
                         opts = m.get("options") or {}
                         if opts.get("boost", cli_kind == "antigravity"):
                             boost = True
     except HubError:
-        pass
+        return "", "", False
     return agent, sid, boost
 
 
@@ -273,15 +264,17 @@ def _watcher_loop(master_fd: int, proc: subprocess.Popen, cli_kind: str,
                   args: List[str], state: Dict[str, Any]) -> None:
     hub = HubClient()
     watcher = HubClient()
-    agent = os.environ.get("YOUCHAT_NAME") or ""
-    sid = ""
-    boost = False
+    watching = ("", "")
     last_seq = 0
     last_inject = 0.0
     started_at = state.get("started_at") or time.time()
 
     while proc.poll() is None and not state["stop"]:
-        agent, sid, boost = _resolve_identity(hub, proc.pid, cli_kind, args, agent, sid, started_at)
+        agent, sid, boost = _resolve_identity(hub, proc.pid, cli_kind, args)
+        if (agent, sid) != watching:
+            watcher.close()
+            last_seq = 0
+            watching = (agent, sid)
         if not agent:
             time.sleep(2.0)
             continue
@@ -298,20 +291,17 @@ def _watcher_loop(master_fd: int, proc: subprocess.Popen, cli_kind: str,
         if max(int(m["seq"]) for m in msgs) < last_seq:
             last_seq = 0
 
-        # Wait until TUI is ready and both the user and the TUI session are idle before injecting
-        while proc.poll() is None and not state["stop"]:
-            now = time.time()
-            if state["line_dirty"] and now - state["last_key"] > 45.0:
-                state["line_dirty"] = False
-            min_boot = 9.0 if cli_kind == "antigravity" else (6.0 if cli_kind == "claude" else 3.5)
-            tui_ready = bool(state.get("tui_ready")) or (now - started_at >= min_boot)
-            user_idle = (now - state["last_key"] >= 3.0) and not state["line_dirty"]
-            out_idle = (now - state["last_out"] >= 1.2)
-            cooldown_ok = (now - last_inject >= 25.0)
-            _, sid, boost = _resolve_identity(hub, proc.pid, cli_kind, args, agent, sid, started_at)
-            if tui_ready and user_idle and out_idle and cooldown_ok and is_session_idle(cli_kind, sid):
-                break
+        now = time.time()
+        if state["line_dirty"] and now - state["last_key"] > 45.0:
+            state["line_dirty"] = False
+        min_boot = 9.0 if cli_kind == "antigravity" else (6.0 if cli_kind == "claude" else 3.5)
+        tui_ready = bool(state.get("tui_ready")) or (now - started_at >= min_boot)
+        user_idle = (now - state["last_key"] >= 3.0) and not state["line_dirty"]
+        out_idle = (now - state["last_out"] >= 1.2)
+        cooldown_ok = (now - last_inject >= 25.0)
+        if not (tui_ready and user_idle and out_idle and cooldown_ok and is_session_idle(cli_kind, sid)):
             time.sleep(0.8)
+            continue
 
         if proc.poll() is not None or state["stop"]:
             break
@@ -320,9 +310,14 @@ def _watcher_loop(master_fd: int, proc: subprocess.Popen, cli_kind: str,
         try:
             still_unread = watcher.call("watch", {"agent": agent, "after_seq": 0, "timeout": 0}, timeout=5)
         except HubError:
-            still_unread = msgs
+            continue
         if not still_unread:
             last_seq = max(last_seq, max(int(m["seq"]) for m in msgs))
+            continue
+
+        # The child may have switched sessions while we waited for its terminal to become idle.
+        current_agent, current_sid, boost = _resolve_identity(hub, proc.pid, cli_kind, args)
+        if (current_agent, current_sid) != watching:
             continue
 
         heavy = any(m.get("kind") in HEAVY_KINDS for m in still_unread)
@@ -337,7 +332,9 @@ def _watcher_loop(master_fd: int, proc: subprocess.Popen, cli_kind: str,
             last_seq = max(last_seq, max(int(m["seq"]) for m in still_unread))
             # If a slash-command popup (e.g. /boost) absorbed the first Enter without submitting, press Enter once more
             time.sleep(1.2)
-            if proc.poll() is None and _session_mtime(cli_kind, sid) <= before_mtime and is_session_idle(cli_kind, sid):
+            if (proc.poll() is None and not state["stop"] and _session_mtime(cli_kind, sid) <= before_mtime
+                    and is_session_idle(cli_kind, sid)
+                    and _resolve_identity(hub, proc.pid, cli_kind, args)[:2] == watching):
                 os.write(master_fd, b"\r")
         except OSError:
             break

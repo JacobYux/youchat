@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 from typing import Any, Dict, List, Optional, Set
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -234,6 +235,8 @@ _IGNORE_PROC_MARKERS = (
 def _classify_agent_proc(args: str) -> Optional[str]:
     if not args or "youchat" in args or any(m in args for m in _IGNORE_PROC_MARKERS):
         return None
+    if os.path.basename(args.split()[0]).lstrip("-") in ("sh", "bash", "zsh", "fish", "dash"):
+        return None  # a shell can mention any session in its command string
     if "app-server" in args and "codex" in args:
         return "codex-daemon"
     if re.search(r"(?:^|[/\s])codex(?:-bin)?(?:\s|$)", args):
@@ -285,6 +288,46 @@ def lsof_session_ids(pids: List[int]) -> List[str]:
             if u not in out:
                 out.append(u)
     return out
+
+
+def process_session_ids(pid: int, argument_ids: List[str], registry_id: str = "") -> Set[str]:
+    """Evidence about this CLI process only. Conflicting IDs do not identify a destination."""
+    ids = set(argument_ids)
+    ids.update(lsof_session_ids([pid]))
+    if registry_id:
+        ids.add(registry_id)
+    return ids
+
+
+def codex_resume_ids(args: List[str]) -> List[str]:
+    return [sid for arg, sid in zip(args, args[1:]) if arg == "resume" and UUID_RE.fullmatch(sid)]
+
+
+def codex_process_resume_ids(pid: int) -> List[str]:
+    """ps flattens argv, so a prompt mentioning 'resume <id>' looks like a resume command."""
+    if sys.platform == "darwin":
+        import ctypes
+        # KERN_PROCARGS2 contains argc, the exec path, padding, then the NUL-delimited argv.
+        mib = (ctypes.c_int * 3)(1, 49, pid)
+        buffer = ctypes.create_string_buffer(os.sysconf("SC_ARG_MAX"))
+        size = ctypes.c_size_t(len(buffer))
+        if ctypes.CDLL(None).sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) != 0:
+            return []
+        data = buffer.raw[:size.value]
+        argc = int.from_bytes(data[:4], sys.byteorder)
+        end = data.find(b"\0", 4)
+        if end < 0 or argc < 1:
+            return []
+        argv = data[end + 1:].lstrip(b"\0").split(b"\0", argc)[:argc]
+    elif sys.platform.startswith("linux"):
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            return []
+    else:
+        return []
+    return codex_resume_ids([os.fsdecode(arg) for arg in argv[1:]])
 
 
 def running_session_ids() -> Set[str]:
@@ -347,39 +390,26 @@ def live_push_session_ids() -> Set[str]:
 
 
 def identify_self() -> List[str]:
-    """Session ids this process belongs to, found by walking up the parent-process chain:
-    a Claude ancestor's registry entry, a UUID in an ancestor's command line, or an ancestor's open session file."""
+    """Identify the nearest CLI owning this MCP server. A shared daemon cannot identify a caller."""
     rows = {int(p): (int(pp), a) for p, pp, a in _ps() if p.isdigit() and pp.isdigit()}
     claude = claude_running()
-    ids: List[str] = []
     env_sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
-    if UUID_RE.fullmatch(env_sid):
-        ids.append(env_sid)
-    ancestors: List[int] = []
-    codex_anc = False
     pid = os.getppid()
     for _ in range(8):
-        if pid in claude and claude[pid] not in ids:
-            ids.append(claude[pid])
-        if pid in rows:
-            ppid, args = rows[pid]
-            ids += [u for u in SESSION_ARG_RE.findall(args) if u not in ids]
-            kind = _classify_agent_proc(args)
-            if kind in ("claude", "codex", "agy"):
-                ancestors.append(pid)
-                if kind == "codex":
-                    codex_anc = True
-            pid = ppid
-        else:
+        if pid <= 1 or pid not in rows:
             break
-        if pid <= 1:
-            break
-    for u in lsof_session_ids(ancestors):
-        if u not in ids:
-            ids.append(u)
-    if codex_anc and not ids:
-        for u in codex_recent_thread_ids(limit=1):
-            if u not in ids:
-                ids.append(u)
-    return ids
+        parent, args = rows[pid]
+        kind = _classify_agent_proc(args)
+        if kind == "codex-daemon":
+            return []
+        if kind in ("claude", "codex", "agy") or pid in claude:
+            arg_ids = codex_process_resume_ids(pid) if kind == "codex" else SESSION_ARG_RE.findall(args)
+            ids = process_session_ids(pid, arg_ids, claude.get(pid, ""))
+            if not ids and kind == "claude" and UUID_RE.fullmatch(env_sid):
+                return [env_sid]
+            return list(ids) if len(ids) == 1 else []
+        pid = parent
+    if os.environ.get("YOUCHAT_KIND") not in ("codex", "antigravity") and UUID_RE.fullmatch(env_sid):
+        return [env_sid]
+    return []
 

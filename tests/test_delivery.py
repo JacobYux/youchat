@@ -19,8 +19,94 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from youchat import hub as hubmod  # noqa: E402
 from youchat import runner as runnermod  # noqa: E402
+from youchat import pty_wrap, sessions  # noqa: E402
 
 TMUX = shutil.which("tmux") or "/opt/homebrew/bin/tmux"
+
+
+class CodexTerminalIdentity(unittest.TestCase):
+    sid = "019f0000-0000-7000-8000-000000000001"
+    other_sid = "019f0000-0000-7000-8000-000000000002"
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("YOUCHAT_NAME", None)
+        self.files = mock.patch.object(sessions, "lsof_session_ids", return_value=[]).start()
+        self.recent = mock.patch.object(sessions, "codex_recent_thread_ids", return_value=[self.sid]).start()
+        self.addCleanup(mock.patch.stopall)
+        self.hub = mock.Mock()
+
+        def call(op, args=None, **kwargs):
+            if op == "whois_session":
+                return {"agent": "worker", "team": "group"} if args["session_ids"] == [self.sid] else {}
+            self.assertEqual(op, "teams")
+            return [{"members": [{"agent": "worker", "session_id": self.sid}]}]
+
+        self.hub.call.side_effect = call
+
+    def identity(self, *args):
+        return pty_wrap._resolve_identity(self.hub, 200, "codex", list(args))[:2]
+
+    def test_plain_codex_has_no_route_to_another_active_session(self):
+        self.assertEqual(self.identity(), ("", ""))
+        self.hub.call.assert_not_called()
+        self.recent.assert_not_called()
+        self.assertEqual(self.identity("resume", self.sid), ("worker", self.sid))
+        self.files.return_value = [self.other_sid]
+        self.assertEqual(self.identity("resume", self.sid), ("", ""))  # conflicting process evidence
+        os.environ["YOUCHAT_NAME"] = "worker"
+        self.assertEqual(self.identity(), ("", ""))
+
+    def test_picker_uses_current_process_and_drops_previous_binding(self):
+        self.files.return_value = [self.sid]
+        self.assertEqual(self.identity("resume"), ("worker", self.sid))
+        self.files.assert_called_with([200])
+        self.files.return_value = [self.other_sid]
+        self.assertEqual(self.identity("resume"), ("", self.other_sid))
+
+    def test_mcp_stops_at_own_cli_or_shared_daemon(self):
+        rows = [["200", "199", "codex"], ["199", "1", "codex resume " + self.sid]]
+        with mock.patch.object(sessions, "_ps", return_value=rows), mock.patch.object(os, "getppid", return_value=200), \
+                mock.patch.object(sessions, "codex_process_resume_ids", return_value=[]), \
+                mock.patch.object(sessions, "claude_running", return_value={}):
+            self.assertEqual(sessions.identify_self(), [])
+            self.files.return_value = [self.other_sid]
+            self.assertEqual(sessions.identify_self(), [self.other_sid])
+            rows[0][2] = "codex app-server --managed-daemon"
+            self.assertEqual(sessions.identify_self(), [])
+            self.recent.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "darwin" or sys.platform.startswith("linux"), "needs process argv")
+    def test_resume_arguments_are_distinct_from_quoted_text(self):
+        for args, expected in [(["resume", self.sid], [self.sid]), (["see resume " + self.sid], [])]:
+            with self.subTest(args=args), subprocess.Popen(
+                [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(10)"] + args,
+                stdout=subprocess.PIPE,
+            ) as proc:
+                try:
+                    self.assertEqual(proc.stdout.readline(), b"ready\n")
+                    self.assertEqual(sessions.codex_process_resume_ids(proc.pid), expected)
+                finally:
+                    proc.terminate()
+
+    def test_watcher_discards_pending_prompt_if_owner_changes(self):
+        proc, watcher = mock.Mock(pid=200), mock.Mock()
+        proc.poll.return_value = None
+        state = {"last_key": 0, "last_out": 0, "line_dirty": False, "tui_ready": True, "stop": False}
+        watcher.call.return_value = [{"seq": 1, "kind": "chat", "sender": "lead"}]
+        def resolve(*args):
+            if watcher.call.called:
+                state["stop"] = True
+                return "", self.other_sid, False
+            return "worker", self.sid, False
+        with mock.patch.object(pty_wrap, "HubClient", side_effect=[self.hub, watcher]), \
+                mock.patch.object(pty_wrap, "_resolve_identity", side_effect=resolve), \
+                mock.patch.object(pty_wrap, "is_session_idle", return_value=True), \
+                mock.patch.object(os, "write") as write:
+            pty_wrap._watcher_loop(0, proc, "codex", [], state)
+            write.assert_not_called()
 
 
 class HubWatchedFlag(unittest.TestCase):
@@ -115,9 +201,13 @@ class TmuxDelivery(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self.tmux, "kill-server")
-        # AA-CDX's case: codex restarted by hand in picker mode (no session id on its command line), not wrapped;
-        # codex titles its pane "<session name> | <dir>"
-        self.tmux("new-session", "-d", "-s", "yc-T", "-n", "T-CDX", "%s --yolo resume --yolo" % self.stub("codex", self.out))
+        # A picker has no ID in argv. Its process holds a rollout for the selected session.
+        logs = os.path.join(self.tmp, "sessions", "2026", "01", "01")
+        os.makedirs(logs)
+        rollout = os.path.join(logs, "rollout-test-%s.jsonl" % self.job()["session_id"])
+        picker = STUB_TUI.replace("import sys", "import sys\nrollout = open(%r, 'w')" % rollout)
+        self.tmux("new-session", "-d", "-s", "yc-T", "-n", "T-CDX",
+                  "%s --yolo resume --yolo" % self.stub("codex", self.out, picker))
         self.tmux("select-pane", "-t", "=yc-T:=T-CDX", "-T", "T-CDX | andair")
         self.wait_for(lambda: os.path.exists(self.out))
         self.r = runnermod.Runner(host="h")
@@ -189,6 +279,9 @@ class TmuxDelivery(unittest.TestCase):
         job = self.job("T-LW", sid="019f0000-0000-7000-8000-0000000000ff")  # same cli, other member and session
         self.assertEqual(self.drive(job), (False, False))
         self.assertEqual(self.got(), [])
+
+    def test_matching_title_without_matching_session_is_left_alone(self):
+        self.assertIsNone(self.r._tmux_pane_for(self.job(), "019f0000-0000-7000-8000-000000000002"))
 
     def test_wrapped_pane_is_left_to_youchat_pty(self):
         out = os.path.join(self.tmp, "wrapped.out")

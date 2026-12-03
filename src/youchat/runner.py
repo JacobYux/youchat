@@ -456,9 +456,8 @@ class Runner:
     def _tmux_pane_for(job: Dict[str, Any], sid: str) -> Optional[Tuple[str, str, bool]]:
         """(pane id, tmux session, pane in copy mode) of the tmux pane where the member's session is open in a
         codex/agy TUI that is NOT under `youchat pty` (e.g. restarted by hand after a self-update). The pane must
-        show the session id on the TUI's command line, or carry the member's name as its title (codex titles
-        panes "<session name> | <dir>"; `youchat open` titles new windows after the member)."""
-        from youchat.sessions import _classify_agent_proc, _ps
+        identify the bound session by its TUI process. A pane title can outlive the session that set it."""
+        from youchat.sessions import SESSION_ARG_RE, _classify_agent_proc, _ps, codex_process_resume_ids, process_session_ids
         exe = which("tmux")
         if not os.path.isabs(exe):
             return None
@@ -489,10 +488,16 @@ class Runner:
                 if "youchat" in a and " pty " in a:
                     continue  # wrapped: that window has its own live push
                 if _classify_agent_proc(a) == want:
-                    tuis.append(a)
+                    tuis.append(p)
                     continue
                 stack.extend(children.get(p, []))
-            if len(tuis) == 1 and ((sid and sid in tuis[0]) or title.split(" | ")[0].strip() == job["agent"]):
+            if len(tuis) != 1:
+                continue
+            tui = tuis[0]
+            argument_ids = codex_process_resume_ids(tui) if want == "codex" else SESSION_ARG_RE.findall(args_of[tui])
+            if sid not in argument_ids and title.split(" | ")[0].strip() != job["agent"]:
+                continue
+            if process_session_ids(tui, argument_ids) == {sid}:
                 return pane, sess, in_mode == "1"
         return None
 
