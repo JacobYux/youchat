@@ -12,10 +12,10 @@ import os
 import re
 import sqlite3
 import subprocess
-import sys
 from typing import Any, Dict, List, Optional, Set
 
-UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+from youchat.processes import UUID_RE, lsof_session_ids, process_argv
+
 HOME = os.path.expanduser("~")
 
 
@@ -222,10 +222,6 @@ def _ps() -> List[List[str]]:
     return rows
 
 
-LSOF_SESSION_RE = re.compile(
-    r"(?:/presence/|/conversations/|/sessions/\d{4}/\d{2}/\d{2}/rollout-[^/\n]*-)("
-    + UUID_RE.pattern + r")(?:\.lock|\.db|\.jsonl)"
-)
 _IGNORE_PROC_MARKERS = (
     "--type=", "Codex Framework.framework", "CodexCLI.app", "exec-server", "codex-code-mode-host",
     "SkyComputerUseService", "chrome-extension://", "/Helpers/disclaimer", "language_server",
@@ -269,27 +265,6 @@ def codex_recent_thread_ids(since_ts: float = 0.0, limit: int = 5) -> List[str]:
     return out
 
 
-def lsof_session_ids(pids: List[int]) -> List[str]:
-    """Find session UUIDs held open by specific `agy` / `codex` PIDs (e.g. presence/*.lock or rollout-*.jsonl)."""
-    pids = [p for p in pids if p > 1]
-    if not pids:
-        return []
-    out: List[str] = []
-    for i in range(0, len(pids), 32):
-        chunk = pids[i:i + 32]
-        try:
-            txt = subprocess.run(
-                ["lsof", "-Fn", "-p", ",".join(str(p) for p in chunk)],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4,
-            ).stdout.decode("utf-8", "replace")
-        except (OSError, subprocess.SubprocessError):
-            continue
-        for u in LSOF_SESSION_RE.findall(txt):
-            if u not in out:
-                out.append(u)
-    return out
-
-
 def process_session_ids(pid: int, argument_ids: List[str], registry_id: str = "") -> Set[str]:
     """Evidence about this CLI process only. Conflicting IDs do not identify a destination."""
     ids = set(argument_ids)
@@ -305,29 +280,7 @@ def codex_resume_ids(args: List[str]) -> List[str]:
 
 def codex_process_resume_ids(pid: int) -> List[str]:
     """ps flattens argv, so a prompt mentioning 'resume <id>' looks like a resume command."""
-    if sys.platform == "darwin":
-        import ctypes
-        # KERN_PROCARGS2 contains argc, the exec path, padding, then the NUL-delimited argv.
-        mib = (ctypes.c_int * 3)(1, 49, pid)
-        buffer = ctypes.create_string_buffer(os.sysconf("SC_ARG_MAX"))
-        size = ctypes.c_size_t(len(buffer))
-        if ctypes.CDLL(None).sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) != 0:
-            return []
-        data = buffer.raw[:size.value]
-        argc = int.from_bytes(data[:4], sys.byteorder)
-        end = data.find(b"\0", 4)
-        if end < 0 or argc < 1:
-            return []
-        argv = data[end + 1:].lstrip(b"\0").split(b"\0", argc)[:argc]
-    elif sys.platform.startswith("linux"):
-        try:
-            with open("/proc/%d/cmdline" % pid, "rb") as f:
-                argv = f.read().split(b"\0")
-        except OSError:
-            return []
-    else:
-        return []
-    return codex_resume_ids([os.fsdecode(arg) for arg in argv[1:]])
+    return codex_resume_ids(process_argv(pid)[1:])
 
 
 def running_session_ids() -> Set[str]:

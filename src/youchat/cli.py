@@ -298,19 +298,18 @@ command -v tmux >/dev/null 2>&1 || { echo "youchat: tmux is required to open a g
 tmux start-server \\; set-environment -gu YOUCHAT_IN_PTY \\; set-environment -gu YOUCHAT_NAME \\; set-environment -gu CLAUDECODE \\; set-environment -gu CLAUDE_CODE_SESSION_ID 2>/dev/null || true
 _yc_sid_busy() {
   [ -n "$1" ] || return 1
-  ps -axo args= 2>/dev/null | grep -F -- "$1" | grep -Ev '_yc_ensure_win|grep -F' | grep -Eq '(^|[/ ])(claude|codex|agy)(-bin)?([ ]|$)|/claude/versions/'
+  printf '%%s\n' "$_yc_local_ids" | grep -Fxq -- "$1"
 }
 _yc_win_busy() {
   _s="$1"; _w="$2"
-  _info=$(tmux list-windows -t "=$_s" -F '#{window_name}|#{pane_dead}|#{pane_pid}|#{pane_current_command}|#{@yc_skip}' 2>/dev/null | awk -F'|' -v w="$_w" '$1 == w {print; exit}')
+  _info=$(tmux list-windows -t "=$_s" -F '#{window_name}|#{pane_dead}|#{pane_pid}|#{pane_current_command}' 2>/dev/null | awk -F'|' -v w="$_w" '$1 == w {print; exit}')
   [ -n "$_info" ] || return 1
   _dead=$(printf '%%s' "$_info" | cut -d'|' -f2)
   _pid=$(printf '%%s' "$_info" | cut -d'|' -f3)
   _cmd=$(printf '%%s' "$_info" | cut -d'|' -f4)
-  _skip=$(printf '%%s' "$_info" | cut -d'|' -f5)
-  [ "$_dead" = "1" ] || [ "$_skip" = "1" ] && return 1
+  [ "$_dead" = "1" ] && return 1
   case "$_cmd" in
-    zsh|-zsh|bash|-bash|sh|-sh|fish|-fish)
+    "${SHELL##*/}"|zsh|-zsh|bash|-bash|sh|-sh|fish|-fish|dash|-dash|ksh|-ksh|tcsh|-tcsh|csh|-csh)
       ps -axo ppid=,comm= 2>/dev/null | awk -v p="$_pid" '$1 == p && $2 !~ /gitstatusd/ {found=1} END {exit !found}' && return 0
       return 1 ;;
     *) return 0 ;;
@@ -358,6 +357,30 @@ def tmux_session_name(team_name: str) -> str:
     return "yc-" + re.sub(r"[^A-Za-z0-9_-]", "-", team_name)
 
 
+def _session_probe_command() -> str:
+    # Printed commands and SSH targets must run the same check, including hosts with an older youchat.
+    import base64
+    import pkgutil
+    import zlib
+    source = pkgutil.get_data("youchat", "processes.py")
+    encoded = base64.b64encode(zlib.compress(source)).decode("ascii")
+    return "python3 -c " + shlex.quote("import base64,zlib;exec(zlib.decompress(base64.b64decode(%r)))" % encoded)
+
+
+def _occupied_message(name: str) -> str:
+    return "[youchat] %s: session in use by another CLI process. Retry after it exits." % name
+
+
+def _remote_member_command(member: dict, command: str) -> str:
+    sid = member.get("session_id")
+    if sid:
+        command = ("_yc_ids=$(%s) || exit 1; "
+                   "if printf '%%s\\n' \"$_yc_ids\" | grep -Fxq -- %s; then printf '%%s\\n' %s; "
+                   "else %s; fi") % (_session_probe_command(), shlex.quote(sid),
+                                     shlex.quote(_occupied_message(member["agent"])), command)
+    return "%s; %s; %s" % (REMOTE_PATH_EXPORT, UNSET_ENV_CMD, command)
+
+
 def tmux_setup_script(team: dict, *, tail: bool = False, ssh_host: Optional[str] = None,
                       already_open: Optional[Set[str]] = None) -> str:
     members = [m for m in (team.get("members") or []) if m.get("cli") in ("claude", "codex", "antigravity")]
@@ -366,17 +389,19 @@ def tmux_setup_script(team: dict, *, tail: bool = False, ssh_host: Optional[str]
     sess = tmux_session_name(team["name"])
     tmux_host = (ssh_host or short_host()).lower()
     lines = [_TMUX_PREAMBLE.rstrip(), _TMUX_ENSURE_WIN.rstrip()]
+    lines.append("_yc_local_ids=$(%s) || exit 1" % _session_probe_command())
     for m in members:
         wname = m["agent"]
         sid = m.get("session_id") or ""
         mcmd = interactive_command(m)
         mhost = (m.get("host") or "").strip()
         if not ssh_host and mhost and mhost.lower() != tmux_host:
-            mcmd = "ssh -t %s %s" % (shlex.quote(mhost), shlex.quote("%s; %s; %s" % (REMOTE_PATH_EXPORT, UNSET_ENV_CMD, mcmd)))
+            mcmd = "ssh -t %s %s" % (shlex.quote(mhost), shlex.quote(_remote_member_command(m, mcmd)))
+            sid = ""  # this session is checked on its member host
         ext = "1" if (already_open and wname in already_open) else "0"
         run_cmd = "%s; unset YOUCHAT_IN_PTY CLAUDECODE CLAUDE_CODE_SESSION_ID; export YOUCHAT_NAME=%s; %s; exec ${SHELL:-/bin/zsh} -l" % (
             REMOTE_PATH_EXPORT, shlex.quote(wname), mcmd)
-        skip_msg = "[youchat] %s is already open outside tmux; close that window first to run it here.\n" % wname
+        skip_msg = _occupied_message(wname) + "\n"
         skip_cmd = "%s; unset YOUCHAT_IN_PTY CLAUDECODE CLAUDE_CODE_SESSION_ID; export YOUCHAT_NAME=%s; printf %%s %s; exec ${SHELL:-/bin/zsh} -l" % (
             REMOTE_PATH_EXPORT, shlex.quote(wname), shlex.quote(skip_msg))
         lines.append("_yc_ensure_win %s %s %s %s %s %s" % (
@@ -533,16 +558,13 @@ def _resolve_terminal(raw: Optional[str], group: bool = False) -> str:
 def _is_member_open(m: dict, ssh_host: Optional[str], running: Set[str]) -> bool:
     mhost = (m.get("host") or "").strip().lower()
     is_remote = bool(ssh_host) or (bool(mhost) and mhost != short_host().lower())
-    if is_remote:
-        return bool(m.get("online"))
     sid = m.get("session_id") or ""
-    if m.get("cli") == "codex" and sid:
-        return sid in running  # codex app-server daemon can keep MCP online after TUI exits
-    return bool(m.get("online") or (sid and sid in running))
+    if sid:
+        return not is_remote and sid in running  # remote bound sessions are checked on their own host
+    return bool(m.get("online"))
 
 
 def _open_group(team: dict, a: argparse.Namespace) -> None:
-    from youchat.sessions import running_session_ids
     members = [m for m in (team.get("members") or []) if m.get("cli") in ("claude", "codex", "antigravity")]
     ssh_host = getattr(a, "ssh", None)
     if not ssh_host and members:
@@ -550,8 +572,8 @@ def _open_group(team: dict, a: argparse.Namespace) -> None:
         hosts = {((m.get("host") or "").strip() or loc).lower(): (m.get("host") or "").strip() for m in members}
         if len(hosts) == 1 and next(iter(hosts)) != loc:
             ssh_host = next(iter(hosts.values()))
-    running = set() if ssh_host else running_session_ids()
-    already_open = {m["agent"] for m in members if _is_member_open(m, ssh_host, running)}
+    # Bound IDs are checked when the setup script actually runs, including --print and --ssh.
+    already_open = {m["agent"] for m in members if not m.get("session_id") and m.get("online")}
     term = _resolve_terminal(getattr(a, "terminal", None), group=True)
     cc_arg = getattr(a, "cc", None)
     use_cc = cc_arg if cc_arg is not None else (term == "iterm")
@@ -592,7 +614,7 @@ def _team_sources(ssh_host: Optional[str], team_name: Optional[str] = None, pref
 
 
 def cmd_open(a: argparse.Namespace) -> None:
-    from youchat.sessions import running_session_ids
+    from youchat.processes import occupied_session_ids
     raw = (getattr(a, "member", None) or "").strip()
     team_opt = (getattr(a, "team", None) or "").strip()
     force_group = bool(getattr(a, "group", False) or getattr(a, "tail", False) or getattr(a, "cc", None) is not None)
@@ -640,11 +662,11 @@ def cmd_open(a: argparse.Namespace) -> None:
             raise last_err if isinstance(last_err, HubError) else HubError(str(last_err))
         raise SystemExit("no member %r%s" % (raw, " in team " + team_opt if team_opt else ""))
     mhost = ssh_host or ((m.get("host") or "").strip() if (m.get("host") or "").strip().lower() != short_host().lower() else "")
-    if _is_member_open(m, mhost or None, set() if mhost else running_session_ids()):
+    if _is_member_open(m, mhost or None, set() if mhost else occupied_session_ids()):
         raise SystemExit("%s is already open (online). Close it first if you want to reopen it." % raw)
     cmd = interactive_command(m)
     if mhost:
-        cmd = "ssh -t %s %s" % (shlex.quote(mhost), shlex.quote("%s; %s; %s" % (REMOTE_PATH_EXPORT, UNSET_ENV_CMD, cmd)))
+        cmd = "ssh -t %s %s" % (shlex.quote(mhost), shlex.quote(_remote_member_command(m, cmd)))
     if a.print or sys.platform != "darwin":
         print(cmd)
         return

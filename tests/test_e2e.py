@@ -12,12 +12,38 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 sys.path.insert(0, SRC)
 
 from youchat.common import HubClient, HubError  # noqa: E402
+
+
+class GroupPresence(unittest.TestCase):
+    def test_only_the_cli_owning_the_session_counts(self):
+        from youchat import processes
+        from youchat.cli import _is_member_open
+        closed = "11111111-2222-3333-4444-555555555555"
+        active = "22222222-2222-3333-4444-555555555555"
+        rows = b"1 S tmux\n2 S zsh\n3 S /bin/agy\n4 S /bin/codex\n5 S /usr/bin/python3\n6 S /bin/claude\n7 Z /bin/agy\n"
+        argv = {1: ["tmux", "new-session", "agy --conversation " + closed],
+                2: ["zsh", "-c", "claude --resume " + closed],
+                3: ["agy", "--conversation=" + active], 4: ["codex", "app-server"],
+                5: ["python3", "/bin/youchat", "mcp"], 6: ["claude", "--resume", active]}
+        with patch.object(processes.subprocess, "check_output", return_value=rows), \
+                patch.object(processes.os, "readlink", side_effect=OSError), \
+                patch.object(processes, "process_argv", side_effect=argv.__getitem__) as read, \
+                patch.object(processes, "lsof_session_ids", return_value=[]) as files, \
+                patch("builtins.open", side_effect=FileNotFoundError):
+            running = processes.occupied_session_ids()
+        self.assertEqual(running, {active})
+        self.assertNotIn(1, [call.args[0] for call in read.call_args_list])
+        files.assert_called_once_with([3])
+        for cli in ("claude", "antigravity", "codex"):
+            self.assertFalse(_is_member_open({"cli": cli, "session_id": closed, "online": True}, None, running))
+            self.assertTrue(_is_member_open({"cli": cli, "session_id": active, "online": False}, None, running))
 
 
 class E2E(unittest.TestCase):
@@ -372,6 +398,9 @@ class E2E(unittest.TestCase):
             wmap = dict(w.split("|", 1) for w in wins)
             self.assertEqual(list(wmap.keys()), ["A1", "A2", "tail"])
             time.sleep(0.4)
+            # A real session can have been started manually inside an old skipped pane (SPN-MAIN-CLD).
+            subprocess.run([real_tmux, "-L", tsock, "set-option", "-w", "-t", "=yc-T-1:=A1", "@yc_skip", "1"],
+                           check=True)
             # re-run with A2 now free: A1 is busy so its pane_pid stays identical; A2 was idle after skip_cmd so it respawns
             script2 = tmux_setup_script(team, tail=True, already_open=set()).replace(
                 'export PATH="', 'export PATH="' + fake_bin + ":")
@@ -380,6 +409,10 @@ class E2E(unittest.TestCase):
                 [real_tmux, "-L", tsock, "list-windows", "-t", "=yc-T-1", "-F", "#{window_name}|#{pane_pid}"],
                 stdout=subprocess.PIPE, check=True).stdout.decode().splitlines())
             self.assertEqual(wins2["A1"], wmap["A1"])
+            self.assertNotEqual(wins2["A2"], wmap["A2"])
+            self.assertEqual(subprocess.check_output(
+                [real_tmux, "-L", tsock, "display-message", "-p", "-t", "=yc-T-1:=A2", "#{@yc_skip}"]
+            ).strip(), b"")
         finally:
             subprocess.run([real_tmux, "-L", tsock, "kill-server"], stderr=subprocess.DEVNULL)
 
