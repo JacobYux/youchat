@@ -123,6 +123,8 @@ youchat hook install-agy
 
 **更多可直接粘贴的提示词**（用全新对话组建小组、让开着的对话入组、恢复暂停的小组、进度汇报……）见 **[docs/PROMPTS.zh-CN.md](docs/PROMPTS.zh-CN.md)**。
 
+科研组可以从一项新任务开始试用[科研工作流](workflows/scientific-research/README.md)。其中包括两类独立复核、写给人的进展简报，以及能在本机复算的案例。
+
 ## 核心概念
 
 <details>
@@ -149,7 +151,7 @@ youchat hook install-agy
 <details>
 <summary><b>agent 获得的 MCP 工具</b></summary>
 
-`register`、`join_team`、`list_agents`、`send_message`、`check_inbox`、`wait_for_message`、`get_thread`、
+`register`、`join_team`、`list_agents`、`send_message`、`check_inbox`、`wait_for_message`、`get_thread`、`get_review_status`、
 `get_team`、`list_teams`、`create_team`、`update_team`、`add_member`、`remove_member`、`find_sessions`。
 agent 用 `send_message(to="human", kind="ask_human" | "result")` 找你。
 </details>
@@ -171,6 +173,7 @@ agent 用 `send_message(to="human", kind="ask_human" | "result")` 找你。
 |---|---|
 | `youchat status` / `agents` / `teams [NAME]` | 健康检查、谁在线、小组成员 |
 | `youchat tail` / `thread ID` | 实时查看全部消息 / 查看某个线程 |
+| `youchat review-status THREAD RESULT_ID --science NAME --experiment NAME` | 查看指定结果的科学复核与开发试验复核记录 |
 | `youchat send TO TEXT` / `inbox [--wait N]` | 以 `human` 身份和小组对话 |
 | `youchat sessions [QUERY]` | 列出本机具名的 Claude/Codex/agy 对话 |
 | `youchat open <TEAM\|MEMBER> [--ssh HOST] [--tail]` | 在 iTerm2 中通过 `tmux -CC` 原生标签页打开整个小组（支持本机或 `--ssh` 远端），或打开单个成员对话 |

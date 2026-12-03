@@ -13,7 +13,7 @@ from typing import List, Optional, Set
 
 from youchat import VERSION
 from youchat.common import HubClient, HubError, ensure_private_dir, home_dir, short_host, sock_path
-from youchat.mcp_server import fmt_inbox, fmt_msg, fmt_time
+from youchat.mcp_server import fmt_inbox, fmt_msg, fmt_review_status, fmt_time
 
 
 def _client(as_name: Optional[str]) -> HubClient:
@@ -72,6 +72,12 @@ def cmd_agents(a: argparse.Namespace) -> None:
 def cmd_thread(a: argparse.Namespace) -> None:
     for m in HubClient().call("thread", {"thread_id": a.thread_id}):
         print(fmt_msg(m) + "\n")
+
+
+def cmd_review_status(a: argparse.Namespace) -> None:
+    result = HubClient().call("review_status", {
+        "thread_id": a.thread, "result_id": a.result_id, "science": a.science, "experiment": a.experiment})
+    print(fmt_review_status(result))
 
 
 def cmd_teams(a: argparse.Namespace) -> None:
@@ -842,6 +848,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     s = sub.add_parser("thread", help="show a thread")
     s.add_argument("thread_id")
     s.set_defaults(fn=cmd_thread)
+
+    s = sub.add_parser("review-status", help="show the two designated reviews of a research result")
+    s.add_argument("thread")
+    s.add_argument("result_id", help="message ID returned when the result was sent")
+    s.add_argument("--science", required=True, help="designated scientific reviewer")
+    s.add_argument("--experiment", required=True, help="designated implementation and experiment reviewer")
+    s.set_defaults(fn=cmd_review_status)
 
     s = sub.add_parser("teams", help="show all teams, or one team")
     s.add_argument("name", nargs="?")

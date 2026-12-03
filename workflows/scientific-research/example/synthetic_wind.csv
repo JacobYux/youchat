@@ -1,0 +1,7 @@
+station,valid_utc,observed_mps,control_mps,trial_mps
+North,2000-01-01T00:00Z,8,9,10
+South,2000-01-01T00:00Z,10,9,8
+North,2000-01-01T06:00Z,12,13,14
+South,2000-01-01T06:00Z,14,13,12
+North,2000-01-01T12:00Z,20,25,
+South,2000-01-01T12:00Z,21,16,

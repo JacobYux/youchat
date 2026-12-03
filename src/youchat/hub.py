@@ -817,6 +817,41 @@ class Hub:
             raise ValueError("no such thread %r" % thread_id)
         return [dict(r) for r in rows]
 
+    def op_review_status(self, conn: Conn, thread_id: str, result_id: str,
+                         science: str, experiment: str) -> Dict[str, Any]:
+        """Look up the latest explicit review of one immutable result by each named reviewer."""
+        result = self.db.execute(
+            "SELECT seq, sender FROM messages WHERE thread_id=? AND id=? AND kind='result'",
+            (thread_id, result_id)).fetchone()
+        if result is None:
+            raise ValueError("no such result %r in thread %r" % (result_id, thread_id))
+        if not all(isinstance(n, str) and NAME_RE.fullmatch(n) for n in (science, experiment)):
+            raise ValueError("give the names of both reviewers")
+        if len({result["sender"], science, experiment}) != 3:
+            raise ValueError("the two reviewers and the result sender must be distinct")
+
+        records = {name: {"reviewer": name, "status": "pending"} for name in (science, experiment)}
+        reviews = self.db.execute(
+            "SELECT id, sender, body FROM messages WHERE thread_id=? AND seq>? "
+            "AND kind='review' AND sender IN (?, ?) ORDER BY seq DESC",
+            (thread_id, result["seq"], science, experiment))
+        for row in reviews:
+            record = records[row["sender"]]
+            if record["status"] != "pending":
+                continue
+            header, _, reason = row["body"].strip().partition("\n")
+            words = header.split()
+            if words[:2] != ["review", result_id]:
+                continue
+            status = "invalid"
+            if len(words) == 3 and words[2] in ("approve", "revise") and reason.strip():
+                status = words[2]
+            record.update(status=status, message_id=row["id"], reason=reason.strip())
+            if all(r["status"] != "pending" for r in records.values()):
+                break
+        return {"thread_id": thread_id, "result_id": result_id,
+                "science": records[science], "experiment": records[experiment]}
+
     def op_log(self, conn: Conn, since: int = 0, limit: int = 100) -> List[Dict[str, Any]]:
         if since <= 0:  # tail: start from the most recent `limit` messages
             rows = self.db.execute(

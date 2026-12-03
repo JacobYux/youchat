@@ -109,6 +109,13 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {"type": "object", "required": ["thread_id"], "properties": {"thread_id": _S}},
     },
     {
+        "name": "get_review_status",
+        "description": "Look up the two named reviewers' recorded opinions on one result in the optional "
+                       "scientific research workflow. Read-only. Use the reviewers designated for this task.",
+        "inputSchema": {"type": "object", "required": ["thread_id", "result_id", "science", "experiment"],
+                        "properties": {"thread_id": _S, "result_id": _S, "science": _S, "experiment": _S}},
+    },
+    {
         "name": "get_team",
         "description": "Show a team briefing (charter, members, roles, online status). Without 'team': your teams.",
         "inputSchema": {"type": "object", "properties": {"team": _S}},
@@ -211,6 +218,18 @@ def fmt_inbox(res: Dict[str, Any], empty: str) -> str:
         parts.append("(%d more unread; call check_inbox again)" % res["remaining"])
     parts.append("Reply with send_message(to=<sender>, thread_id=<thread>, kind=..., body=...).")
     return "\n\n".join(parts)
+
+
+def fmt_review_status(result: Dict[str, Any]) -> str:
+    lines = ["Result %s in thread %s" % (result["result_id"], result["thread_id"])]
+    for role in ("science", "experiment"):
+        record = result[role]
+        line = "%s (%s): %s" % (role, record["reviewer"], record["status"])
+        if "message_id" in record:
+            line += " [%s]" % record["message_id"]
+        lines.append(line)
+        lines.extend("    " + detail for detail in record.get("reason", "").splitlines())
+    return "\n".join(lines)
 
 
 def fmt_team(t: Dict[str, Any], me: Optional[str] = None) -> str:
@@ -462,6 +481,10 @@ class McpServer:
     def tool_get_thread(self, thread_id: str) -> str:
         self.ensure_registered()
         return "\n\n".join(fmt_msg(m) for m in self.hub.call("thread", {"thread_id": thread_id}))
+
+    def tool_get_review_status(self, thread_id: str, result_id: str, science: str, experiment: str) -> str:
+        return fmt_review_status(self.hub.call("review_status", {
+            "thread_id": thread_id, "result_id": result_id, "science": science, "experiment": experiment}))
 
     def tool_get_team(self, team: Optional[str] = None) -> str:
         me = self.ensure_registered()

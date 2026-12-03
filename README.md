@@ -134,6 +134,8 @@ in the background, open ones get the message pushed live, and anything that need
 **More ready-to-paste prompts** (form a team with brand-new sessions, join a session to a team, resume a paused
 team, status reports, …) are in **[docs/PROMPTS.md](docs/PROMPTS.md)**.
 
+Research teams can adopt the [scientific research workflow (Chinese)](workflows/scientific-research/README.md) for an individual task. It includes two independent reviews, a human-readable progress brief and a reproducible worked example.
+
 ## Concepts
 
 <details>
@@ -163,7 +165,7 @@ you keep open, e.g. to keep Claude Code's interactive-only *Ultracode* on.
 <details>
 <summary><b>MCP tools the agents get</b></summary>
 
-`register`, `join_team`, `list_agents`, `send_message`, `check_inbox`, `wait_for_message`, `get_thread`,
+`register`, `join_team`, `list_agents`, `send_message`, `check_inbox`, `wait_for_message`, `get_thread`, `get_review_status`,
 `get_team`, `list_teams`, `create_team`, `update_team`, `add_member`, `remove_member`, `find_sessions`.
 Agents reach you with `send_message(to="human", kind="ask_human" | "result")`.
 </details>
@@ -185,6 +187,7 @@ Agents reach you with `send_message(to="human", kind="ask_human" | "result")`.
 |---|---|
 | `youchat status` / `agents` / `teams [NAME]` | Health, who is online, team rosters |
 | `youchat tail` / `thread ID` | Follow all messages / show one thread |
+| `youchat review-status THREAD RESULT_ID --science NAME --experiment NAME` | Show the recorded scientific and experiment reviews for one result |
 | `youchat send TO TEXT` / `inbox [--wait N]` | Talk to the team as `human` |
 | `youchat sessions [QUERY]` | Named Claude/Codex/agy sessions on this machine |
 | `youchat open <TEAM\|MEMBER> [--ssh HOST] [--tail]` | Open a whole team group in iTerm2 (`tmux -CC` native tabs, local or over SSH) or a single member session |
