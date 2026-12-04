@@ -16,7 +16,8 @@ struct GroupsView: View {
     var body: some View {
         let visible = sort(model.visibleTeams)
         let hidden = sort(model.hiddenTeams)
-        LazyVStack(alignment: .leading, spacing: 10) {
+        // Laying out all group cards together avoids repeated lazy-stack offset corrections in the popover.
+        VStack(alignment: .leading, spacing: 10) {
             if let err = model.hubError {
                 Card(accent: Color.red.opacity(0.35)) {
                     VStack(alignment: .leading, spacing: 4) {
