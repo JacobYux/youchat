@@ -14,6 +14,7 @@ final class AppModel: ObservableObject {
     @Published var remoteHosts: [String] = []
     @Published var usage: [Provider: ProviderUsage] = [:]
     @Published var refreshing: Set<Provider> = []
+    @Published var now: Date = Date()
 
     private var localTeams: [Team] = []
     private var localRecent: [String: [Message]] = [:]
@@ -31,10 +32,13 @@ final class AppModel: ObservableObject {
         rebuildMergedGroups()
         refreshGroups()
         refreshUsage()
+        timers.append(Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.now = Date() }
+        })
         timers.append(Timer.scheduledTimer(withTimeInterval: 5 * 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshGroups()
-                self?.refreshUsage([.codex])     // local file read, cheap
+                self?.refreshUsage([.codex])
             }
         })
         timers.append(Timer.scheduledTimer(withTimeInterval: Self.usageInterval, repeats: true) { [weak self] _ in
@@ -45,13 +49,13 @@ final class AppModel: ObservableObject {
     /// Menu bar title, e.g. "C 66 · X 82 · A 32" (weekly usage %).
     var menuTitle: String {
         Provider.allCases.map { p in
-            let w = usage[p]?.weekly.map { String(Int($0.effectiveUsed().rounded())) } ?? "–"
+            let w = usage[p]?.weekly(now: now).map { String(Int($0.effectiveUsed(now: now).rounded())) } ?? "–"
             return "\(p.short) \(w)"
         }.joined(separator: " · ")
     }
 
     var worstWeekly: Double {
-        usage.values.compactMap { $0.weekly?.effectiveUsed() }.max() ?? 0
+        usage.values.compactMap { $0.weekly(now: now)?.effectiveUsed(now: now) }.max() ?? 0
     }
 
     // MARK: groups
@@ -130,7 +134,19 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: usage
+    func onPopoverOpen() {
+        now = Date()
+        refreshGroups()
+        let stale = Provider.allCases.filter { p in
+            let maxAge: TimeInterval = (p == .codex) ? 60 : 180
+            guard let t = usage[p]?.asOf else { return true }
+            return now.timeIntervalSince(t) >= maxAge
+        }
+        if !stale.isEmpty { refreshUsage(stale) }
+    }
+
     func refreshUsage(_ which: [Provider] = Provider.allCases) {
+        now = Date()
         for p in which where !refreshing.contains(p) {
             refreshing.insert(p)
             Task.detached {
@@ -140,8 +156,10 @@ final class AppModel: ObservableObject {
                     if u.windows.isEmpty, let old = self.usage[p] {   // keep last good numbers
                         u.windows = old.windows
                         u.asOf = old.asOf
+                        u.resetCredits = old.resetCredits
                     }
                     self.usage[p] = u
+                    self.now = Date()
                     self.refreshing.remove(p)
                     UsageProviders.saveCache(Array(self.usage.values))
                 }
@@ -161,8 +179,8 @@ final class AppModel: ObservableObject {
     /// Which vendor to lean on next: the one with the lowest weekly pace.
     var advice: String? {
         let rows = usage.values.compactMap { u -> (Provider, Double)? in
-            guard let w = u.weekly else { return nil }
-            return (u.provider, Self.pace(w) ?? 0)
+            guard let w = u.weekly(now: now) else { return nil }
+            return (u.provider, Self.pace(w, now: now) ?? 0)
         }
         guard rows.count >= 2, let lo = rows.min(by: { $0.1 < $1.1 }),
               let hi = rows.max(by: { $0.1 < $1.1 }), hi.1 - lo.1 > 0.15 else { return nil }

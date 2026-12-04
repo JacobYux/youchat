@@ -50,7 +50,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         if popover.isShown {
             closePopover()
         } else if Date().timeIntervalSince(lastClosedAt) > 0.25 {
-            model.refreshGroups()
+            model.onPopoverOpen()
             popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
             popover.contentViewController?.view.window?.makeKeyAndOrderFront(nil)

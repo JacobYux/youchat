@@ -27,9 +27,9 @@ Needs macOS 14+ and `swiftc` (Xcode Command Line Tools). No Xcode project.
 | | Source | Refresh |
 |---|---|---|
 | Groups | hub socket (`$YOUCHAT_SOCK` or `/tmp/youchat-<uid>/hub.sock`), read-only `teams` + `log` | 5 min, and each time the panel opens |
-| Claude | `claude -p "/usage" --no-session-persistence` | 15 min |
-| Antigravity | `agy -p "/usage"` | 15 min |
-| Codex | latest `rate_limits` event in `~/.codex/sessions/**.jsonl` | 5 min (only changes when you use Codex) |
+| Claude | `claude -p "/usage" --no-session-persistence` | 15 min, and on panel open if stale |
+| Antigravity | `agy -p "/usage"` | 15 min, and on panel open if stale |
+| Codex | `codex app-server` (`account/rateLimits/read`, including reset cards), fallback `~/.codex/sessions/**.jsonl` | 5 min, and on panel open if stale |
 
 No tokens are read and no private HTTP APIs are called. The last result is cached in
 `~/.youchat/mac/usage.json`.

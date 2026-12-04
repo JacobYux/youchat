@@ -28,8 +28,9 @@ enum UsageProviders {
         return d
     }
 
-    /// Run a command, return its stdout+stderr. Kills it after `timeout` seconds.
-    static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 60) throws -> String {
+    /// Run a command, return its stdout+stderr. Kills it after `timeout` seconds (or when `stopWhen` matches).
+    static func run(_ exe: String, _ args: [String], stdin: String? = nil, timeout: TimeInterval = 60,
+                    stopWhen: ((String) -> Bool)? = nil) throws -> String {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
@@ -41,7 +42,8 @@ enum UsageProviders {
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
-        p.standardInput = FileHandle.nullDevice
+        let inPipe: Pipe? = stdin != nil ? Pipe() : nil
+        p.standardInput = inPipe ?? FileHandle.nullDevice
         var out = Data()
         let lock = NSLock()
         pipe.fileHandleForReading.readabilityHandler = { h in
@@ -49,8 +51,18 @@ enum UsageProviders {
             lock.lock(); out.append(d); lock.unlock()
         }
         try p.run()
+        if let s = stdin, let d = s.data(using: .utf8) {
+            try? inPipe?.fileHandleForWriting.write(contentsOf: d)
+        }
         let deadline = Date().addingTimeInterval(timeout)
-        while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.2) }
+        while p.isRunning && Date() < deadline {
+            if let stop = stopWhen {
+                lock.lock(); let cur = String(decoding: out, as: UTF8.self); lock.unlock()
+                if stop(cur) { break }
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        try? inPipe?.fileHandleForWriting.close()
         if p.isRunning { p.terminate() }
         p.waitUntilExit()
         pipe.fileHandleForReading.readabilityHandler = nil
@@ -95,8 +107,23 @@ enum UsageProviders {
         return String(decoding: h.readDataToEndOfFile(), as: UTF8.self).components(separatedBy: "\n")
     }
 
+    static let codexRPCInput = [
+        #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"youchat-bar","version":"0.1.0"}}}"#,
+        #"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        #"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#, ""
+    ].joined(separator: "\n")
+
     static func codex() -> ProviderUsage {
         var u = ProviderUsage(provider: .codex)
+        if let exe = which("codex"),
+           let out = try? run(exe, ["app-server"], stdin: codexRPCInput, timeout: 15,
+                              stopWhen: { UsageParsers.parseCodexRPC($0) != nil }),
+           let r = UsageParsers.parseCodexRPC(out) {
+            u.windows = r.windows
+            u.resetCredits = r.resetCredits
+            u.asOf = Date()
+            return u
+        }
         let root = URL(fileURLWithPath: "\(home)/.codex/sessions")
         let keys: [URLResourceKey] = [.contentModificationDateKey]
         guard let it = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys) else {

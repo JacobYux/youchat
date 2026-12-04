@@ -56,6 +56,14 @@ check(x?.windows.first?.resetsAt == Date(timeIntervalSince1970: 1793600105), "co
 check(x?.asOf != nil, "codex: as-of timestamp")
 check(UsageParsers.parseCodexLine(#"{"type":"event_msg","payload":{"type":"agent_message"}}"#) == nil, "codex: no rate_limits -> nil")
 
+// Real JSON-RPC response from `codex app-server` (`account/rateLimits/read`), including reset cards.
+let codexRPC = #"{"id":1,"result":{}}"# + "\n" +
+    #"{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":89,"windowDurationMins":10080,"resetsAt":1794359607},"secondary":null},"rateLimitResetCredits":{"availableCount":2}}}"#
+let xRpc = UsageParsers.parseCodexRPC(codexRPC)
+check(xRpc?.windows.count == 1 && xRpc?.windows.first?.usedPercent == 89, "codex rpc: week 89%")
+check(xRpc?.windows.first?.resetsAt == Date(timeIntervalSince1970: 1794359607), "codex rpc: resetsAt")
+check(xRpc?.resetCredits == 2, "codex rpc: 2 reset credits")
+
 // A window whose reset time has passed counts as 0%.
 let stale = UsageWindow(label: "Week", usedPercent: 82, resetsAt: date("2026-10-01T00:00:00Z"))
 check(stale.effectiveUsed(now: now) == 0, "stale window reads as reset")

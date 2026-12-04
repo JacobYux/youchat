@@ -14,9 +14,9 @@ struct UsageView: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.yellow.opacity(0.3)))
             }
             ForEach(Provider.allCases) { p in
-                ProviderCard(provider: p, usage: model.usage[p], busy: model.refreshing.contains(p))
+                ProviderCard(provider: p, usage: model.usage[p], busy: model.refreshing.contains(p), now: model.now)
             }
-            Text("Claude / Antigravity 每 15 分钟用 `/usage` 刷新；Codex 读本地会话记录，只在你用过之后才会变。")
+            Text("Claude / Antigravity 用 `/usage` 实时拉取；Codex 通过 `app-server` 实时拉取额度、重置时间与重置卡。")
                 .font(.caption2).foregroundStyle(.tertiary)
         }
         .padding(10)
@@ -28,22 +28,23 @@ struct ProviderCard: View {
     let provider: Provider
     let usage: ProviderUsage?
     let busy: Bool
+    let now: Date
 
     var body: some View {
-        let headline = usage?.weekly
+        let headline = usage?.weekly(now: now)
         let others = (usage?.windows ?? []).filter { $0.id != headline?.id }
         Card {
             VStack(alignment: .leading, spacing: 8) {
                 header(headline)
                 if let w = headline {
-                    HeadlineWindow(window: w)
+                    HeadlineWindow(window: w, now: now)
                 } else if !busy {
                     Text("暂无数据").font(.caption).foregroundStyle(.secondary)
                 }
                 if !others.isEmpty {
                     Divider()
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(others) { SecondaryWindow(window: $0) }
+                        ForEach(others) { SecondaryWindow(window: $0, now: now) }
                     }
                 }
                 if let e = usage?.error {
@@ -60,11 +61,15 @@ struct ProviderCard: View {
             if busy {
                 ProgressView().controlSize(.small)
             } else if let t = usage?.asOf {
-                Text("截至 \(Fmt.relative(t))").font(.caption2).foregroundStyle(.tertiary)
+                Text("截至 \(Fmt.relative(t, now: now))").font(.caption2).foregroundStyle(.tertiary)
+            }
+            if let credits = usage?.resetCredits, credits > 0 {
+                Pill(text: "重置卡 ×\(credits)", color: .teal)
+                    .help("当前账号有 \(credits) 张可用额度重置卡（Full reset）")
             }
             Spacer()
             if let w = headline {
-                let used = w.effectiveUsed()
+                let used = w.effectiveUsed(now: now)
                 Text("\(Int(used.rounded()))%")
                     .font(.system(.title2, design: .rounded)).bold().monospacedDigit()
                     .foregroundStyle(Fmt.numberColor(used))
@@ -76,18 +81,19 @@ struct ProviderCard: View {
 /// The weekly window the menu bar number comes from: full-width bar, countdown, pace.
 struct HeadlineWindow: View {
     let window: UsageWindow
+    let now: Date
 
     var body: some View {
-        let used = window.effectiveUsed()
-        let pace = window.label.contains("Week") ? AppModel.pace(window) : nil
+        let used = window.effectiveUsed(now: now)
+        let pace = window.label.contains("Week") ? AppModel.pace(window, now: now) : nil
         VStack(alignment: .leading, spacing: 5) {
-            UsageBar(percent: used, height: 7, marker: Fmt.elapsedShare(window))
+            UsageBar(percent: used, height: 7, marker: Fmt.elapsedShare(window, now: now))
                 .help("竖线是本周已经过去的比例；填充超过竖线，就是用得比补得快")
             HStack(spacing: 6) {
                 Text(window.label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
                 if let r = window.resetsAt {
-                    Text("重置 \(Fmt.countdown(r))")
+                    Text("重置 \(Fmt.countdown(r, now: now))")
                         .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         .help(r.formatted(.dateTime.weekday(.abbreviated).month().day().hour().minute()))
                 }
@@ -96,7 +102,7 @@ struct HeadlineWindow: View {
                         .help("已用比例 ÷ 本周已过去的时间比例；超过 100% 表示照现在的速度会提前用完")
                 }
             }
-            if let left = Fmt.exhaustion(window) {
+            if let left = Fmt.exhaustion(window, now: now) {
                 Label("照现在的速度 \(left) 后就用完了", systemImage: "hare.fill")
                     .font(.caption2).foregroundStyle(.orange)
             }
@@ -107,9 +113,10 @@ struct HeadlineWindow: View {
 /// Every other window of the vendor, kept deliberately quieter than the headline.
 struct SecondaryWindow: View {
     let window: UsageWindow
+    let now: Date
 
     var body: some View {
-        let used = window.effectiveUsed()
+        let used = window.effectiveUsed(now: now)
         HStack(spacing: 8) {
             Text(window.label).font(.caption).foregroundStyle(.secondary)
                 .lineLimit(1).frame(width: 148, alignment: .leading)
@@ -118,7 +125,7 @@ struct SecondaryWindow: View {
                 .font(.system(.caption, design: .monospaced)).monospacedDigit()
                 .foregroundStyle(used >= 75 ? Fmt.numberColor(used) : Color.secondary)
                 .frame(width: 32, alignment: .trailing)
-            Text(window.resetsAt.map { Fmt.countdown($0) } ?? "")
+            Text(window.resetsAt.map { Fmt.countdown($0, now: now) } ?? "")
                 .font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
                 .lineLimit(1).frame(width: 72, alignment: .trailing)
         }

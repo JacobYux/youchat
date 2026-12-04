@@ -81,7 +81,8 @@ enum Provider: String, Codable, CaseIterable, Identifiable {
 struct ProviderUsage: Codable, Hashable, Identifiable {
     var provider: Provider
     var windows: [UsageWindow] = []
-    var asOf: Date? = nil      // when the numbers were observed
+    var asOf: Date? = nil          // when the numbers were observed
+    var resetCredits: Int? = nil   // available rate-limit reset cards (e.g. Codex Full reset)
     var error: String? = nil
     var id: String { provider.rawValue }
 

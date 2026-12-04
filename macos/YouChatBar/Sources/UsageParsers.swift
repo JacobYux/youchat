@@ -80,11 +80,38 @@ enum UsageParsers {
         return out
     }
 
-    // MARK: Codex — `rate_limits` in ~/.codex/sessions/**/rollout-*.jsonl
+    // MARK: Codex — live via `codex app-server` (`account/rateLimits/read`) or fallback `~/.codex/sessions`
     static func windowLabel(minutes: Double) -> String {
         if minutes >= 10000 && minutes <= 10200 { return "Week" }
         if minutes == 300 { return "5h" }
         return minutes >= 1440 ? "\(Int(minutes / 1440))d" : "\(Int(minutes / 60))h"
+    }
+
+    static func parseCodexWindows(_ rl: [String: Any]) -> [UsageWindow] {
+        var out: [UsageWindow] = []
+        for key in ["primary", "secondary"] {
+            guard let w = rl[key] as? [String: Any],
+                  let used = ((w["usedPercent"] ?? w["used_percent"]) as? NSNumber)?.doubleValue else { continue }
+            let mins = ((w["windowDurationMins"] ?? w["window_minutes"]) as? NSNumber)?.doubleValue ?? 0
+            let reset = ((w["resetsAt"] ?? w["resets_at"]) as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+            out.append(UsageWindow(label: windowLabel(minutes: mins), usedPercent: used, resetsAt: reset))
+        }
+        return out
+    }
+
+    /// Parse JSON-RPC output from `codex app-server` for `account/rateLimits/read`.
+    static func parseCodexRPC(_ text: String) -> (windows: [UsageWindow], resetCredits: Int?)? {
+        for raw in text.components(separatedBy: .newlines) {
+            guard let data = raw.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let result = obj["result"] as? [String: Any],
+                  let rl = result["rateLimits"] as? [String: Any] else { continue }
+            let out = parseCodexWindows(rl)
+            guard !out.isEmpty else { continue }
+            let credits = ((result["rateLimitResetCredits"] as? [String: Any])?["availableCount"] as? NSNumber)?.intValue
+            return (out, credits)
+        }
+        return nil
     }
 
     /// Parse one rollout line that contains "rate_limits". Returns nil if it has none.
@@ -93,14 +120,7 @@ enum UsageParsers {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let payload = obj["payload"] as? [String: Any],
               let rl = payload["rate_limits"] as? [String: Any] else { return nil }
-        var out: [UsageWindow] = []
-        for key in ["primary", "secondary"] {
-            guard let w = rl[key] as? [String: Any],
-                  let used = (w["used_percent"] as? NSNumber)?.doubleValue else { continue }
-            let mins = (w["window_minutes"] as? NSNumber)?.doubleValue ?? 0
-            let reset = (w["resets_at"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
-            out.append(UsageWindow(label: windowLabel(minutes: mins), usedPercent: used, resetsAt: reset))
-        }
+        let out = parseCodexWindows(rl)
         let isoFrac = ISO8601DateFormatter()
         isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let asOf = (obj["timestamp"] as? String).flatMap { isoFrac.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) }
