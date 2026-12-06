@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -17,7 +18,14 @@ from youchat import VERSION
 from youchat.common import HubClient, HubError, HubUnavailable, short_host
 
 DEFAULT_PROTOCOL = "2025-06-18"
-MAX_WAIT = int(os.environ.get("YOUCHAT_MAX_WAIT", "55"))  # keep below client tool timeouts (Codex: 60s)
+# Longest single wait_for_message call. Codex (and unknown clients) abort tool calls after 60 s, so they keep
+# 55 s. Claude Code allows long tool calls, so it may block far longer; the hub caps each "wait" op at 300 s,
+# so long waits are made of several hub waits inside this server instead of several model calls.
+MAX_WAIT = int(os.environ.get("YOUCHAT_MAX_WAIT", "55"))
+MAX_WAIT_CLAUDE = int(os.environ.get("YOUCHAT_MAX_WAIT_CLAUDE", "1800"))
+HUB_WAIT_CHUNK = 280
+_PTY_WRAPPER_RE = re.compile(r"youchat\S*\s+pty\s")
+_SHELLS = ("sh", "bash", "zsh", "fish", "dash")
 KINDS = ["chat", "task", "handoff", "question", "result", "review_request", "review", "ask_human"]
 
 INSTRUCTIONS = """\
@@ -31,7 +39,7 @@ roles and the team charter: follow it to decide whom to contact and how to hand 
 Messaging: address teammates by exact name (or 'team:<NAME>' for everyone); set kind \
 (task / handoff / question / result / review_request / review / ask_human / chat); reply with the same \
 thread_id. Messages must be self-contained: recipients cannot see your context, and agents on other \
-hosts cannot read your files. Use wait_for_message to wait for replies instead of guessing.
+hosts cannot read your files. Never guess a teammate's answer: wait for it (see Waiting below).
 
 Forming a team (when the user asks you to coordinate): discuss goal and roles with the user, propose \
 team name, charter and member list (name, role, cli, host, session to resume or new, model, effort, \
@@ -98,7 +106,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "wait_for_message",
         "description": "Block until a new message arrives or the timeout passes (max %ds), then return unread "
-                       "messages. Call repeatedly to wait longer." % MAX_WAIT,
+                       "messages." % MAX_WAIT,
         "inputSchema": {"type": "object", "properties": {
             "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT, "default": min(30, MAX_WAIT)},
         }},
@@ -190,6 +198,30 @@ TOOLS: List[Dict[str, Any]] = [
 ]
 
 
+WAIT_WAKEABLE = (
+    "Waiting: this session is woken automatically when a youchat message arrives (it is typed into your "
+    "window or pushed live), even after your turn has ended. So when you are waiting for a reply, a review or "
+    "a scheduled order and have nothing else to do, END YOUR TURN. Do not loop on wait_for_message: every call "
+    "re-sends your whole context and costs about as much as real work, even when no message comes.")
+WAIT_POLLING = (
+    "Waiting: this session is NOT woken automatically when a message arrives. To wait for a reply, call "
+    "wait_for_message once with a long timeout (up to %ds); it returns as soon as a message arrives.")
+EMPTY_WAKEABLE = (
+    "No new messages after %ds. Stop waiting here: this session is woken automatically when a message arrives. "
+    "If you have nothing else to do, end your turn now and do not call wait_for_message again.")
+
+
+def wait_tool(cap: int, wakeable: bool) -> Dict[str, Any]:
+    desc = "Block until a new message arrives or the timeout passes (max %ds), then return unread messages." % cap
+    if wakeable:
+        desc += (" Only for a reply you expect within a minute or two. To wait longer, end your turn instead: "
+                 "this session is woken automatically when a message arrives.")
+    else:
+        desc += " Use one call with a long timeout rather than many short ones."
+    return {"name": "wait_for_message", "description": desc, "inputSchema": {"type": "object", "properties": {
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": cap, "default": min(30, cap)}}}}
+
+
 def guess_kind(client_name: str) -> str:
     n = client_name.lower()
     for key, kind in (("claude", "claude"), ("codex", "codex"), ("antigravity", "antigravity"),
@@ -261,6 +293,7 @@ class McpServer:
         self.out = sys.stdout
         self._out_lock = threading.Lock()
         self._push_started = False
+        self._wakeable: Optional[bool] = None
 
     # -- live push into the session (Claude Code channels) -------------------------------------
     def channels_supported(self) -> bool:
@@ -288,6 +321,47 @@ class McpServer:
         except Exception:
             pass
         return True
+
+    def under_pty_wrapper(self) -> bool:
+        """True when the agent CLI that launched us runs inside `youchat pty`, which types a wake line into
+        the idle session when a message arrives. Walks up from our parent; a shell in between means we were
+        started by a nested CLI (e.g. from a Bash tool), not by the wrapped session."""
+        try:
+            from youchat.sessions import _ps
+            rows = {int(p): (int(pp), a) for p, pp, a in _ps() if p.isdigit() and pp.isdigit()}
+        except Exception:
+            return False
+        pid = os.getppid()
+        for _ in range(4):
+            if pid not in rows or pid <= 1:
+                return False
+            ppid, args = rows[pid]
+            if _PTY_WRAPPER_RE.search(args):
+                return True
+            if args and os.path.basename(args.split()[0]).lstrip("-") in _SHELLS:
+                return False
+            pid = ppid
+        return False
+
+    def wakeable(self) -> bool:
+        """Can a new message wake this session by itself once its turn has ended (youchat pty wrapper, or
+        Claude Code channel push)? Then the agent should end its turn instead of polling wait_for_message."""
+        if self._wakeable is None:
+            env = os.environ.get("YOUCHAT_WAKEABLE")
+            if env in ("0", "1"):
+                self._wakeable = env == "1"
+            else:
+                self._wakeable = self.under_pty_wrapper() or (self.kind() == "claude" and self.channels_supported())
+        return self._wakeable
+
+    def wait_cap(self) -> int:
+        if self.kind() == "claude" and not self.wakeable():
+            return max(MAX_WAIT, MAX_WAIT_CLAUDE)
+        return MAX_WAIT
+
+    def tools(self) -> List[Dict[str, Any]]:
+        return [wait_tool(self.wait_cap(), self.wakeable()) if t["name"] == "wait_for_message" else t
+                for t in TOOLS]
 
     def start_push(self) -> None:
         if self._push_started or not self.channels_supported():
@@ -456,7 +530,9 @@ class McpServer:
                                                    res["thread_id"])
         if res["offline"]:
             txt += " Currently offline (queued): %s." % ", ".join(res["offline"])
-        return txt + " Use wait_for_message to wait for a reply."
+        if self.wakeable():
+            return txt + " A reply wakes this session automatically: if you have nothing else to do, end your turn."
+        return txt + " To wait for a reply, call wait_for_message once with a long timeout."
 
     def _with_team_reminder(self, text: str) -> str:
         try:
@@ -473,10 +549,22 @@ class McpServer:
 
     def tool_wait_for_message(self, timeout_seconds: int = 30) -> str:
         self.ensure_registered()
-        t = max(1, min(int(timeout_seconds), MAX_WAIT))
-        res = self.hub.call("wait", {"timeout": t}, timeout=t + 15)
-        return self._with_team_reminder(
-            fmt_inbox(res, "No new messages after %ds. Call wait_for_message again to keep waiting." % t))
+        asked = max(1, int(timeout_seconds))
+        t = min(asked, self.wait_cap())
+        deadline = time.time() + t
+        while True:  # the hub caps one wait at 300 s: chain them here rather than through the model
+            left = deadline - time.time()
+            chunk = max(1, min(int(round(left)), HUB_WAIT_CHUNK))
+            res = self.hub.call("wait", {"timeout": chunk}, timeout=chunk + 15)
+            if res.get("messages") or left <= HUB_WAIT_CHUNK:
+                break
+        if self.wakeable():
+            empty = EMPTY_WAKEABLE % t
+        else:
+            empty = "No new messages after %ds." % t
+            if asked > t:
+                empty += " (You asked for %ds; this client allows at most %ds per call.)" % (asked, t)
+        return self._with_team_reminder(fmt_inbox(res, empty))
 
     def tool_get_thread(self, thread_id: str) -> str:
         self.ensure_registered()
@@ -588,7 +676,7 @@ class McpServer:
             except HubError as e:
                 print("youchat: could not register yet: %s" % e, file=sys.stderr)
             caps: Dict[str, Any] = {"tools": {"listChanged": False}}
-            instructions = INSTRUCTIONS
+            instructions = INSTRUCTIONS + "\n\n" + (WAIT_WAKEABLE if self.wakeable() else WAIT_POLLING % self.wait_cap())
             if self.channels_supported():
                 caps["experimental"] = {"claude/channel": {}}
                 instructions += ("\n\nLive delivery: new youchat messages may arrive as <channel source=\"youchat\" "
@@ -604,7 +692,7 @@ class McpServer:
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": TOOLS}
+            result = {"tools": self.tools()}
         elif method == "tools/call":
             result = self.call_tool(params.get("name", ""), params.get("arguments") or {})
         else:
