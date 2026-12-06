@@ -19,10 +19,11 @@ from youchat.common import HubClient, HubError, HubUnavailable, short_host
 
 DEFAULT_PROTOCOL = "2025-06-18"
 # Longest single wait_for_message call. Codex (and unknown clients) abort tool calls after 60 s, so they keep
-# 55 s. Claude Code allows long tool calls, so it may block far longer; the hub caps each "wait" op at 300 s,
-# so long waits are made of several hub waits inside this server instead of several model calls.
+# 55 s. Claude Code allows long tool calls but aborts one that sends nothing for 1800 s
+# (CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT), so it gets 1500 s. The hub caps each "wait" op at 300 s, so long
+# waits are made of several hub waits inside this server instead of several model calls.
 MAX_WAIT = int(os.environ.get("YOUCHAT_MAX_WAIT", "55"))
-MAX_WAIT_CLAUDE = int(os.environ.get("YOUCHAT_MAX_WAIT_CLAUDE", "1800"))
+MAX_WAIT_CLAUDE = int(os.environ.get("YOUCHAT_MAX_WAIT_CLAUDE", "1500"))
 HUB_WAIT_CHUNK = 280
 _PTY_WRAPPER_RE = re.compile(r"youchat\S*\s+pty\s")
 _SHELLS = ("sh", "bash", "zsh", "fish", "dash")
