@@ -371,13 +371,29 @@ def _occupied_message(name: str) -> str:
     return "[youchat] %s: session in use by another CLI process. Retry after it exits." % name
 
 
+WAIT_POLL_SECONDS = 10
+
+
+def _waiting_message(name: str) -> str:
+    return ("[youchat] %s: 这个对话正被另一个进程占用（多半是 runner 在后台替它跑一轮，或别的窗口开着它）。\n"
+            "[youchat] 它一空出来就会在这里自动启动，不用手动 resume。按 Ctrl+C 放弃等待。\n" % name)
+
+
+def _wait_then_run(name: str, sid: str, command: str, then_shell: bool = True) -> str:
+    """Shell snippet for a member window whose session is busy: poll until no CLI process holds the session,
+    then run the member's normal command. Ctrl+C drops to a shell instead. Starting it by hand (e.g.
+    `codex --yolo` and picking the conversation) would leave a window youchat cannot identify or wake."""
+    return ("printf %%s %s; trap 'printf \"\\n[youchat] stopped waiting.\\n\"; exec ${SHELL:-/bin/zsh} -l' INT; "
+            "while _yc_ids=$(%s) && printf '%%s\\n' \"$_yc_ids\" | grep -Fxq -- %s; do sleep %d; done; "
+            "trap - INT; %s%s") % (
+        shlex.quote(_waiting_message(name)), _session_probe_command(), shlex.quote(sid), WAIT_POLL_SECONDS, command,
+        "; exec ${SHELL:-/bin/zsh} -l" if then_shell else "")
+
+
 def _remote_member_command(member: dict, command: str) -> str:
     sid = member.get("session_id")
     if sid:
-        command = ("_yc_ids=$(%s) || exit 1; "
-                   "if printf '%%s\\n' \"$_yc_ids\" | grep -Fxq -- %s; then printf '%%s\\n' %s; "
-                   "else %s; fi") % (_session_probe_command(), shlex.quote(sid),
-                                     shlex.quote(_occupied_message(member["agent"])), command)
+        command = _wait_then_run(member["agent"], sid, command, then_shell=False)
     return "%s; %s; %s" % (REMOTE_PATH_EXPORT, UNSET_ENV_CMD, command)
 
 
@@ -401,9 +417,13 @@ def tmux_setup_script(team: dict, *, tail: bool = False, ssh_host: Optional[str]
         ext = "1" if (already_open and wname in already_open) else "0"
         run_cmd = "%s; unset YOUCHAT_IN_PTY CLAUDECODE CLAUDE_CODE_SESSION_ID; export YOUCHAT_NAME=%s; %s; exec ${SHELL:-/bin/zsh} -l" % (
             REMOTE_PATH_EXPORT, shlex.quote(wname), mcmd)
-        skip_msg = _occupied_message(wname) + "\n"
-        skip_cmd = "%s; unset YOUCHAT_IN_PTY CLAUDECODE CLAUDE_CODE_SESSION_ID; export YOUCHAT_NAME=%s; printf %%s %s; exec ${SHELL:-/bin/zsh} -l" % (
-            REMOTE_PATH_EXPORT, shlex.quote(wname), shlex.quote(skip_msg))
+        if sid:  # wait for the session to be released, then start it properly (never leave a bare shell)
+            skip_cmd = "%s; unset YOUCHAT_IN_PTY CLAUDECODE CLAUDE_CODE_SESSION_ID; export YOUCHAT_NAME=%s; %s" % (
+                REMOTE_PATH_EXPORT, shlex.quote(wname), _wait_then_run(wname, sid, mcmd))
+        else:
+            skip_msg = _occupied_message(wname) + "\n"
+            skip_cmd = "%s; unset YOUCHAT_IN_PTY CLAUDECODE CLAUDE_CODE_SESSION_ID; export YOUCHAT_NAME=%s; printf %%s %s; exec ${SHELL:-/bin/zsh} -l" % (
+                REMOTE_PATH_EXPORT, shlex.quote(wname), shlex.quote(skip_msg))
         lines.append("_yc_ensure_win %s %s %s %s %s %s" % (
             shlex.quote(sess), shlex.quote(wname), shlex.quote(sid), ext,
             shlex.quote(run_cmd), shlex.quote(skip_cmd)))

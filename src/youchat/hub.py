@@ -96,6 +96,11 @@ WAKE_COOLDOWN = float(os.environ.get("YOUCHAT_WAKE_COOLDOWN", "20"))       # s b
 WAKE_BUDGET = int(os.environ.get("YOUCHAT_WAKE_BUDGET", "30"))             # wakes per team per hour
 WAKE_LEASE = float(os.environ.get("YOUCHAT_WAKE_LEASE", str(3 * 3600)))   # max runtime of one wake
 NOPROGRESS_LIMIT = 3                                                       # wakes that read nothing
+# A wake that finds the session open in a window youchat cannot deliver to ("busy") is retried after 1, 2, 4,
+# 8 then 15 minutes, not every 80 s: each retry may pop a desktop notice, and the moment that window closes the
+# runner grabs the session in the background, which locks it against the user reopening it.
+BUSY_BACKOFF_FIRST = 60.0
+BUSY_BACKOFF_MAX = float(os.environ.get("YOUCHAT_BUSY_BACKOFF_MAX", "900"))
 HUMAN = "human"
 HEAVY_KINDS = {"task", "handoff", "review_request", "review"}  # wakes that deserve boost / ultra modes
 
@@ -163,6 +168,7 @@ class Hub:
         self.leases: Dict[str, Dict[str, Any]] = {}   # agent -> {expires, wake_id, unread, host}
         self.last_wake: Dict[str, float] = {}        # agent -> when its last wake finished
         self.noprogress: Dict[str, int] = {}         # agent -> consecutive wakes that consumed nothing
+        self.busy_streak: Dict[str, int] = {}        # agent -> consecutive wakes that found its session busy
         self.human_cursor: Dict[str, int] = {}       # runner name -> last message seq notified
         self.next_due = float("inf")                  # earliest time a cooling-down agent becomes wakeable
 
@@ -513,6 +519,7 @@ class Hub:
         self.db.execute("DELETE FROM teams WHERE name=?", (name,))
         for a in members:
             self.noprogress.pop(a, None)
+            self.busy_streak.pop(a, None)
             self.last_wake.pop(a, None)
             self.leases.pop(a, None)
         log("team deleted:", name, "by", conn.name)
@@ -572,6 +579,14 @@ class Hub:
     def _is_watched(self, agent: str, now: float) -> bool:
         return bool(self.waiters.get(agent)) or (now - self.last_watch.get(agent, 0.0) < 35.0)
 
+    def _busy_backoff(self, agent: str, busy: bool) -> float:
+        if not busy:
+            self.busy_streak.pop(agent, None)
+            return 0.0
+        n = self.busy_streak.get(agent, 0) + 1
+        self.busy_streak[agent] = n
+        return min(BUSY_BACKOFF_MAX, BUSY_BACKOFF_FIRST * 2 ** (n - 1))
+
     def _oldest_unread_age(self, agent: str, now: float) -> float:
         row = self.db.execute(
             "SELECT MIN(m.created_at) FROM deliveries d JOIN messages m ON m.id = d.message_id "
@@ -609,6 +624,7 @@ class Hub:
                 continue
             unread = self._unread_count(a)
             if unread == 0:
+                self.busy_streak.pop(a, None)  # caught up: the next message starts a fresh back-off
                 continue
             if a in self.online or self._is_watched(a, now):
                 age = self._oldest_unread_age(a, now)
@@ -697,7 +713,7 @@ class Hub:
         lease = self.leases.pop(agent, None)
         now = time.time()
         # busy = the session is open on that host: back off longer, it will read its messages itself
-        self.last_wake[agent] = now + (60 if note == "busy" else 0)
+        self.last_wake[agent] = now + self._busy_backoff(agent, note == "busy")
         self.db.execute("UPDATE wakes SET finished_at=?, exit_code=?, note=? WHERE id=?",
                         (now, exit_code, (note or "")[:500], wake_id))
         if session_id:  # a newly created session reports its id: remember it for future resumes
@@ -728,6 +744,7 @@ class Hub:
 
     def op_wake_reset(self, conn: Conn, agent: str) -> Dict[str, Any]:
         self.noprogress.pop(agent, None)
+        self.busy_streak.pop(agent, None)
         self.last_wake.pop(agent, None)
         self.leases.pop(agent, None)
         self._poke_runners()

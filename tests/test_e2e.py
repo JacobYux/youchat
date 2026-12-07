@@ -387,7 +387,7 @@ class E2E(unittest.TestCase):
             {"agent": "A1", "cli": "claude", "session_id": "11111111-2222-3333-4444-555555555555", "cwd": self.tmp},
             {"agent": "A2", "cli": "codex", "session_id": "22222222-2222-3333-4444-555555555555", "cwd": self.tmp},
         ]}
-        env = dict(self.env, PATH=fake_bin + ":" + os.environ.get("PATH", ""))
+        env = dict(self.env, PATH=fake_bin + ":" + os.environ.get("PATH", ""), SHELL="/bin/sh")
         script1 = tmux_setup_script(team, tail=True, already_open={"A2"}).replace(
             'export PATH="', 'export PATH="' + fake_bin + ":")
         try:
@@ -401,15 +401,32 @@ class E2E(unittest.TestCase):
             # A real session can have been started manually inside an old skipped pane (SPN-MAIN-CLD).
             subprocess.run([real_tmux, "-L", tsock, "set-option", "-w", "-t", "=yc-T-1:=A1", "@yc_skip", "1"],
                            check=True)
-            # re-run with A2 now free: A1 is busy so its pane_pid stays identical; A2 was idle after skip_cmd so it respawns
+            # A2 was "already open": its window waited for the session and, since nothing holds it, started
+            # the member by itself, so a re-run leaves both windows alone.
             script2 = tmux_setup_script(team, tail=True, already_open=set()).replace(
                 'export PATH="', 'export PATH="' + fake_bin + ":")
+
+            def windows():
+                return dict(w.split("|", 1) for w in subprocess.run(
+                    [real_tmux, "-L", tsock, "list-windows", "-t", "=yc-T-1", "-F", "#{window_name}|#{pane_pid}"],
+                    stdout=subprocess.PIPE, check=True).stdout.decode().splitlines())
+
+            member_a2 = fake_bin + "/youchat pty codex"
+            for _ in range(50):  # the session probe takes a moment before the member starts
+                pane = subprocess.check_output([real_tmux, "-L", tsock, "capture-pane", "-p", "-t", "=yc-T-1:=A2"])
+                if subprocess.run(["pgrep", "-f", member_a2], stdout=subprocess.DEVNULL).returncode == 0:
+                    break
+                time.sleep(0.2)
+            self.assertIn("A2", pane.decode())
             subprocess.run(["/bin/sh", "-c", script2], check=True, env=env, timeout=15)
-            wins2 = dict(w.split("|", 1) for w in subprocess.run(
-                [real_tmux, "-L", tsock, "list-windows", "-t", "=yc-T-1", "-F", "#{window_name}|#{pane_pid}"],
-                stdout=subprocess.PIPE, check=True).stdout.decode().splitlines())
+            wins2 = windows()
             self.assertEqual(wins2["A1"], wmap["A1"])
-            self.assertNotEqual(wins2["A2"], wmap["A2"])
+            self.assertEqual(wins2["A2"], wmap["A2"])
+            # once the member exits, its window is a bare shell again and a re-run starts it afresh
+            subprocess.run(["pkill", "-f", member_a2])
+            time.sleep(1.0)
+            subprocess.run(["/bin/sh", "-c", script2], check=True, env=env, timeout=15)
+            self.assertNotEqual(windows()["A2"], wmap["A2"])
             self.assertEqual(subprocess.check_output(
                 [real_tmux, "-L", tsock, "display-message", "-p", "-t", "=yc-T-1:=A2", "#{@yc_skip}"]
             ).strip(), b"")

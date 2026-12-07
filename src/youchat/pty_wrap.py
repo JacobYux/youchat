@@ -340,6 +340,36 @@ def _watcher_loop(master_fd: int, proc: subprocess.Popen, cli_kind: str,
             break
 
 
+def unidentified_member_hint(cli_kind: str, args: List[str], hub: Optional[HubClient] = None) -> str:
+    """A member window (`youchat open` sets YOUCHAT_NAME) whose Codex / Antigravity CLI was started without the
+    member's session id, e.g. `codex --yolo` and then picking the conversation from the list. Their sessions
+    are held by a shared daemon, so this wrapper cannot tell which conversation the window shows and never
+    delivers youchat messages there. Returns the warning to show, or "" when the start is fine."""
+    name = os.environ.get("YOUCHAT_NAME") or ""
+    if not name or cli_kind not in ("codex", "antigravity"):
+        return ""
+    ids = codex_resume_ids(args) if cli_kind == "codex" else SESSION_ARG_RE.findall(" ".join(args))
+    if ids:
+        return ""
+    client = hub or HubClient()
+    try:
+        teams = client.call("teams", timeout=5)
+    except HubError:
+        return ""
+    finally:
+        if hub is None:
+            client.close()
+    member = next((m for t in teams for m in t.get("members") or [] if m.get("agent") == name), None)
+    sid = (member or {}).get("session_id") or ""
+    if not sid:  # a member without a session yet: a fresh start is how it gets one
+        return ""
+    team = next(t["name"] for t in teams if member in (t.get("members") or []))
+    resume = "codex resume %s" % sid if cli_kind == "codex" else "agy --conversation %s" % sid
+    return ("[youchat] 这个窗口属于 %s，但这次启动没有带它的会话 ID（比如 `codex --yolo` 后在列表里挑对话）。\n"
+            "[youchat] youchat 认不出这个窗口是哪个对话，新消息不会推送到这里，消息会一直堆着。\n"
+            "[youchat] 请退出后运行 `youchat open %s`，或在这里用 `%s` 启动。\n" % (name, team, resume))
+
+
 def run_pty(argv: List[str]) -> int:
     if not argv:
         raise SystemExit("usage: youchat pty <agy|codex|claude> [args...]")
@@ -348,6 +378,11 @@ def run_pty(argv: List[str]) -> int:
     cli_kind = _cli_kind(exe)
     if not should_wrap(cli_kind, args):
         os.execvp(exe, [exe] + args)
+    hint = unidentified_member_hint(cli_kind, args)
+    if hint:
+        sys.stderr.write(hint)
+        sys.stderr.flush()
+        time.sleep(6)  # the TUI clears the screen when it starts
     if cli_kind == "claude" and "--dangerously-load-development-channels" not in args:
         args = ["--dangerously-load-development-channels", "server:youchat"] + args
 
