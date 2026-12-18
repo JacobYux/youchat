@@ -46,16 +46,24 @@ enum UsageProviders {
         p.standardInput = inPipe ?? FileHandle.nullDevice
         var out = Data()
         let lock = NSLock()
+        let eof = DispatchSemaphore(value: 0)
         pipe.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData
+            if d.isEmpty {
+                h.readabilityHandler = nil
+                eof.signal()
+                return
+            }
             lock.lock(); out.append(d); lock.unlock()
         }
+        defer { pipe.fileHandleForReading.readabilityHandler = nil }
+        try Task.checkCancellation()
         try p.run()
         if let s = stdin, let d = s.data(using: .utf8) {
             try? inPipe?.fileHandleForWriting.write(contentsOf: d)
         }
         let deadline = Date().addingTimeInterval(timeout)
-        while p.isRunning && Date() < deadline {
+        while p.isRunning && !Task.isCancelled && Date() < deadline {
             if let stop = stopWhen {
                 lock.lock(); let cur = String(decoding: out, as: UTF8.self); lock.unlock()
                 if stop(cur) { break }
@@ -63,11 +71,22 @@ enum UsageProviders {
             Thread.sleep(forTimeInterval: 0.1)
         }
         try? inPipe?.fileHandleForWriting.close()
-        if p.isRunning { p.terminate() }
-        p.waitUntilExit()
-        pipe.fileHandleForReading.readabilityHandler = nil
-        lock.lock(); out.append(pipe.fileHandleForReading.readDataToEndOfFile()); lock.unlock()
-        return String(decoding: out, as: UTF8.self)
+        if p.isRunning {
+            // Only target a whole process group when cancelling a probe that leads its own group.
+            let pid = p.processIdentifier
+            let target = Task.isCancelled && getpgid(pid) == pid ? -pid : pid
+            kill(target, SIGTERM)
+            let grace = ContinuousClock.now + .milliseconds(300)
+            while kill(target, 0) == 0 && ContinuousClock.now < grace {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if kill(target, 0) == 0 { kill(target, SIGKILL) }
+        }
+        try Task.checkCancellation()
+        // A descendant can keep stdout open after the command exits. Never wait indefinitely for EOF.
+        _ = eof.wait(timeout: .now() + .milliseconds(300))
+        try Task.checkCancellation()
+        return lock.withLock { String(decoding: out, as: UTF8.self) }
     }
 
     static func stripANSI(_ s: String) -> String {
@@ -124,6 +143,7 @@ enum UsageProviders {
             u.asOf = Date()
             return u
         }
+        guard !Task.isCancelled else { return u }
         let root = URL(fileURLWithPath: "\(home)/.codex/sessions")
         let keys: [URLResourceKey] = [.contentModificationDateKey]
         guard let it = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys) else {
@@ -131,6 +151,7 @@ enum UsageProviders {
         }
         var files: [(URL, Date)] = []
         for case let f as URL in it where f.pathExtension == "jsonl" {
+            if Task.isCancelled { return u }
             let d = (try? f.resourceValues(forKeys: Set(keys)))?.contentModificationDate ?? .distantPast
             files.append((f, d))
         }

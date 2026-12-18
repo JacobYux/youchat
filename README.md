@@ -224,8 +224,13 @@ youchat open WECHAT --no-cc          # use standard in-terminal tmux status bar 
 the Python package (nothing in `src/youchat` uses it, and Linux installs never see it):
 
 - **Groups**: what every team is for (charter), its members, who does what (roles), who is online, recent messages.
-- **Usage**: Claude / Codex / Antigravity 5-hour and weekly usage with reset times, a weekly pace marker, and a hint
-  about which vendor to lean on next. The menu bar shows weekly usage, e.g. `C 82 · X 33 · A 34`.
+- **Usage** shows 5-hour and weekly usage, reset times, and weekly pace. Click **用量设置** at the bottom of
+  the panel to choose any one, two, or all three of Claude, Codex, and Antigravity. Turning off Claude stops
+  its usage checks and leaves just Codex and Antigravity in the menu bar, e.g. `X 33 · A 34`. Your selection
+  is saved locally and leaves team members and messages unchanged.
+
+Usage checks use each CLI's existing authentication. Turning off monitoring leaves the CLI signed in,
+keeps its MCP registration, and does not disable background wakes for team members.
 
 ```sh
 macos/build.sh --install   # build with swiftc (Xcode Command Line Tools), copy to ~/Applications, start at login

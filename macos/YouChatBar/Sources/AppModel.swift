@@ -12,8 +12,9 @@ final class AppModel: ObservableObject {
     @Published var hiddenGroups: Set<String> = []
     @Published var showHidden: Bool = false
     @Published var remoteHosts: [String] = []
-    @Published var usage: [Provider: ProviderUsage] = [:]
-    @Published var refreshing: Set<Provider> = []
+    @Published private(set) var enabledProviders: [Provider]
+    @Published private(set) var usage: [Provider: ProviderUsage] = [:]
+    @Published private(set) var refreshing: [Provider: Task<Void, Never>] = [:]
     @Published var now: Date = Date()
 
     private var localTeams: [Team] = []
@@ -23,12 +24,28 @@ final class AppModel: ObservableObject {
     private var timers: [Timer] = []
     static let usageInterval: TimeInterval = 15 * 60
 
-    init() {
+    private static let providersKey = "enabledUsageProviders"
+    private let defaults: UserDefaults
+    private let fetchUsage: @Sendable (Provider) -> ProviderUsage
+    private let saveUsage: ([ProviderUsage]) -> Void
+
+    init(defaults: UserDefaults = .standard, cachedUsage: [ProviderUsage] = UsageProviders.loadCache(),
+         fetchUsage: @escaping @Sendable (Provider) -> ProviderUsage = { UsageProviders.fetch($0) },
+         saveUsage: @escaping ([ProviderUsage]) -> Void = UsageProviders.saveCache) {
+        self.defaults = defaults
+        self.fetchUsage = fetchUsage
+        self.saveUsage = saveUsage
+        let saved = defaults.stringArray(forKey: Self.providersKey) ?? []
+        let selected = Provider.allCases.filter { saved.contains($0.rawValue) }
+        enabledProviders = selected.isEmpty ? Provider.allCases : selected
+        for u in cachedUsage where enabledProviders.contains(u.provider) { usage[u.provider] = u }
+    }
+
+    func start() {
         let cfg = Self.loadGroupsConfig()
         hiddenGroups = cfg.hidden
         remoteHosts = cfg.remoteHosts
         remoteCache = Self.loadRemoteCache()
-        for u in UsageProviders.loadCache() { usage[u.provider] = u }
         rebuildMergedGroups()
         refreshGroups()
         refreshUsage()
@@ -48,7 +65,7 @@ final class AppModel: ObservableObject {
 
     /// Menu bar title, e.g. "C 66 · X 82 · A 32" (weekly usage %).
     var menuTitle: String {
-        Provider.allCases.map { p in
+        enabledProviders.map { p in
             let w = usage[p]?.weekly(now: now).map { String(Int($0.effectiveUsed(now: now).rounded())) } ?? "–"
             return "\(p.short) \(w)"
         }.joined(separator: " · ")
@@ -134,10 +151,25 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: usage
+    func setEnabled(_ p: Provider, _ enabled: Bool) {
+        guard enabledProviders.contains(p) != enabled else { return }
+        let selected = Provider.allCases.filter { $0 == p ? enabled : enabledProviders.contains($0) }
+        guard !selected.isEmpty else { return }
+        enabledProviders = selected
+        defaults.set(selected.map(\.rawValue), forKey: Self.providersKey)
+        if enabled {
+            refreshUsage([p])
+        } else {
+            refreshing.removeValue(forKey: p)?.cancel()
+            usage.removeValue(forKey: p)
+            saveUsage(Array(usage.values))
+        }
+    }
+
     func onPopoverOpen() {
         now = Date()
         refreshGroups()
-        let stale = Provider.allCases.filter { p in
+        let stale = enabledProviders.filter { p in
             let maxAge: TimeInterval = (p == .codex) ? 60 : 180
             guard let t = usage[p]?.asOf else { return true }
             return now.timeIntervalSince(t) >= maxAge
@@ -147,11 +179,13 @@ final class AppModel: ObservableObject {
 
     func refreshUsage(_ which: [Provider] = Provider.allCases) {
         now = Date()
-        for p in which where !refreshing.contains(p) {
-            refreshing.insert(p)
-            Task.detached {
-                let fresh = UsageProviders.fetch(p)
+        for p in which where enabledProviders.contains(p) && refreshing[p] == nil {
+            refreshing[p] = Task.detached { [fetchUsage] in
+                guard !Task.isCancelled else { return }
+                let fresh = fetchUsage(p)
                 await MainActor.run {
+                    // The provider may have been switched off and back on during this probe.
+                    guard !Task.isCancelled else { return }
                     var u = fresh
                     if u.windows.isEmpty, let old = self.usage[p] {   // keep last good numbers
                         u.windows = old.windows
@@ -160,8 +194,8 @@ final class AppModel: ObservableObject {
                     }
                     self.usage[p] = u
                     self.now = Date()
-                    self.refreshing.remove(p)
-                    UsageProviders.saveCache(Array(self.usage.values))
+                    self.refreshing.removeValue(forKey: p)
+                    self.saveUsage(Array(self.usage.values))
                 }
             }
         }

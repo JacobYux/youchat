@@ -1,4 +1,4 @@
-// Parser tests, run with macos/tests/test.sh (no Xcode needed).
+// Parser and app model tests, run with macos/tests/test.sh (no Xcode needed).
 import Foundation
 
 var failures = 0
@@ -78,6 +78,118 @@ check(rTeam.id == "macmini:ANDAIR", "remote team id prefixes sshHost")
 let cfgData = try! JSONEncoder().encode(GroupsConfig(hidden: ["Youchat-Toolbar"], remoteHosts: ["macmini"]))
 let cfg = try! JSONDecoder().decode(GroupsConfig.self, from: cfgData)
 check(cfg.hidden.contains("Youchat-Toolbar") && cfg.remoteHosts == ["macmini"], "GroupsConfig round-trip")
+
+func waitForStart(_ signal: DispatchSemaphore) async -> Bool {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global().async {
+            continuation.resume(returning: signal.wait(timeout: .now() + 2) == .success)
+        }
+    }
+}
+
+// Exercise the actual refresh path without launching vendor CLIs or touching the user's cache.
+@MainActor
+func testUsageSettings() async {
+    let suite = "YouChatBar.tests." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let reset = Date().addingTimeInterval(3 * 86400)
+    let cached = zip(Provider.allCases, [99.0, 50, 10]).map { p, percent in
+        ProviderUsage(provider: p, windows: [UsageWindow(label: "Week", usedPercent: percent, resetsAt: reset)])
+    }
+    var saved: [ProviderUsage] = []
+    func makeModel() -> AppModel {
+        AppModel(defaults: defaults, cachedUsage: cached,
+                 fetchUsage: { ProviderUsage(provider: $0, error: "offline") },
+                 saveUsage: { saved = $0 })
+    }
+
+    for mask in 1...7 {
+        defaults.removePersistentDomain(forName: suite)
+        let model = makeModel()
+        let enabled = Provider.allCases.enumerated().filter { mask & (1 << $0.offset) != 0 }.map(\.element)
+        for p in Provider.allCases where !enabled.contains(p) { model.setEnabled(p, false) }
+        if enabled.count == 1 { model.setEnabled(enabled[0], false) }
+        let restored = makeModel()
+        check(model.enabledProviders == enabled && restored.enabledProviders == enabled,
+              "selection \(mask): persisted in menu order, at least one provider")
+        let rows = cached.filter { enabled.contains($0.provider) }
+        let title = rows.map { "\($0.provider.short) \(Int($0.windows[0].usedPercent))" }.joined(separator: " · ")
+        check(restored.menuTitle == title && restored.worstWeekly == rows[0].windows[0].usedPercent,
+              "selection \(mask): menu and alerts ignore disabled cached rows")
+        check((restored.advice != nil) == (enabled.count > 1) &&
+              !Provider.allCases.contains { !enabled.contains($0) && restored.advice?.contains($0.title) == true },
+              "selection \(mask): advice only compares enabled services")
+        restored.refreshUsage([.codex])
+        restored.refreshUsage([.claude, .agy])
+        check(Set(restored.refreshing.keys) == Set(enabled), "selection \(mask): timer refreshes")
+        for task in restored.refreshing.values { await task.value }
+        check(Set(saved.map(\.provider)) == Set(enabled) && restored.menuTitle == title,
+              "selection \(mask): offline fallback keeps only enabled data")
+    }
+
+    // Hold the first successful response until the replacement has already been saved.
+    let replacement = DispatchSemaphore(value: 0)
+    let started = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let model = AppModel(defaults: defaults, cachedUsage: cached, fetchUsage: { p in
+        let old = replacement.wait(timeout: .now()) == .timedOut
+        if old {
+            started.signal()
+            _ = release.wait(timeout: .now() + 5)
+        }
+        return ProviderUsage(provider: p, windows: [UsageWindow(label: "Week", usedPercent: old ? 99 : 12)])
+    }, saveUsage: { saved = $0 })
+    model.refreshUsage([.claude])
+    let previous = model.refreshing[.claude]!
+    let inFlight = await waitForStart(started)
+    check(inFlight, "first probe started before disabling")
+    model.setEnabled(.claude, false)
+    check(previous.isCancelled && model.menuTitle == "X 50 · A 10", "disable cancels an in-flight probe")
+    check(!saved.contains { $0.provider == .claude }, "disabled usage removed from cache")
+    replacement.signal()
+    model.setEnabled(.claude, true)
+    check(model.refreshing[.claude] != nil, "re-enable immediately requests fresh usage")
+    await model.refreshing[.claude]?.value
+    check(model.menuTitle == "C 12 · X 50 · A 10", "replacement response displayed")
+    release.signal()
+    await previous.value
+    check(model.menuTitle == "C 12 · X 50 · A 10" && model.refreshing.isEmpty &&
+          saved.first { $0.provider == .claude }?.windows.first?.usedPercent == 12,
+          "late cancelled response cannot overwrite menu or cache")
+}
+await testUsageSettings()
+
+// The bounded drain must still capture the tail of a normal command with more than one pipeful.
+let bulk = try UsageProviders.run("/bin/sh", ["-c", "head -c 262144 /dev/zero; printf end >&2"])
+check(bulk.utf8.count == 262147 && bulk.hasSuffix("end"), "complete stdout and stderr after normal exit")
+let early = try UsageProviders.run("/bin/sh", ["-c", "read line; echo \"$line\"; exec /bin/sleep 3"],
+                                   stdin: "ready\n", stopWhen: { $0.contains("ready") })
+check(early == "ready\n", "stopWhen preserves the response")
+
+// Both fixtures finish by themselves even if cancellation regresses.
+for (name, script) in [
+    ("ignores TERM", "trap '' TERM; echo ready; exec /bin/sleep 3"),
+    ("inherited stdout", "(trap '' TERM; exec /bin/sleep 3) & echo ready; wait")
+] {
+    let started = DispatchSemaphore(value: 0)
+    let probe = Task.detached {
+        try UsageProviders.run("/bin/sh", ["-c", script], timeout: 5, stopWhen: { output in
+            if output.contains("ready") { started.signal() }
+            return false
+        })
+    }
+    let ready = await waitForStart(started)
+    let start = ContinuousClock.now
+    probe.cancel()
+    let result = await probe.result
+    check(ready && start.duration(to: .now) < .milliseconds(1500), "prompt cancellation: \(name)")
+    if case .failure(let error) = result {
+        check(error is CancellationError, "cancellation error: \(name)")
+    } else {
+        check(false, "cancelled probe returned output: \(name)")
+    }
+}
 
 print(failures == 0 ? "\nALL PASSED" : "\n\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

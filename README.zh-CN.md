@@ -209,7 +209,9 @@ youchat open WECHAT --no-cc          # 使用标准终端内 tmux 状态栏模�
 [`macos/`](macos/README.md) 里是 **YouChat Bar**，一个 macOS 14+ 的菜单栏小 App。它和 Python 包完全分开（`src/youchat` 不引用它，Linux 安装也看不到它）：
 
 - **Groups**：每个小组的用途（章程）、成员、分工（角色）、在线状态和最近消息。
-- **Usage**：Claude / Codex / Antigravity 的 5 小时和周用量、重置时间、周用量节奏刻度，以及接下来该优先用哪家的提示。菜单栏上直接显示三家的周用量，例如 `C 82 · X 33 · A 34`。
+- **Usage** 显示 5 小时和每周用量、重置时间以及用量节奏。点击面板底部的 **用量设置**，即可在 Claude、Codex 和 Antigravity 中任选一到三家。选择会自动保存。关闭 Claude 后，菜单栏只显示其余两家的周用量，例如 `X 33 · A 34`，也不再查询 Claude 用量。小组成员和消息不受影响。
+
+用量查询沿用本机各 CLI 的登录状态。关闭用量监控不会注销账号、移除 MCP 注册或停止小组成员的后台唤醒。
 
 ```sh
 macos/build.sh --install   # 用 swiftc（Xcode 命令行工具）编译，装到 ~/Applications，并设为登录时启动

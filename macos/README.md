@@ -7,12 +7,19 @@ package: nothing in `src/youchat` imports it, and Linux/server installs never se
 - **Groups**: every team's purpose (charter), members, roles, online state, recent messages, and one-click buttons to open a whole team workspace in iTerm2 + `tmux` (`youchat open <TEAM>`) or an individual member session.
 - **Usage**: Claude / Codex / Antigravity 5-hour and weekly usage, with reset times.
 
+Open **用量设置** at the bottom of the panel to choose which providers to monitor. All three start
+enabled and at least one must stay on. Changes take effect immediately and persist on this Mac.
+Only enabled providers are queried and included in the menu bar, usage cards, alerts and advice.
+These switches leave Groups and the background runner unchanged. YouChat Bar uses each CLI's existing
+authentication. Turning off Claude does not sign out of Claude Code, unregister the `youchat` MCP
+server in Claude Code, or remove Claude members from teams.
+
 ## Build / install
 
 ```sh
 macos/build.sh             # -> macos/build/YouChatBar.app
 macos/build.sh --install   # copy to ~/Applications and start at login
-macos/tests/test.sh        # parser tests
+macos/tests/test.sh        # parser and usage settings tests
 ```
 
 Needs macOS 14+ and `swiftc` (Xcode Command Line Tools). No Xcode project.

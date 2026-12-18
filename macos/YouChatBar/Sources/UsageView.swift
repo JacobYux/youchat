@@ -13,13 +13,23 @@ struct UsageView: View {
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.yellow.opacity(0.14)))
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.yellow.opacity(0.3)))
             }
-            ForEach(Provider.allCases) { p in
-                ProviderCard(provider: p, usage: model.usage[p], busy: model.refreshing.contains(p), now: model.now)
+            ForEach(model.enabledProviders) { p in
+                ProviderCard(provider: p, usage: model.usage[p], busy: model.refreshing[p] != nil, now: model.now)
             }
-            Text("Claude / Antigravity 用 `/usage` 实时拉取；Codex 通过 `app-server` 实时拉取额度、重置时间与重置卡。")
+            Text(sourceNote)
                 .font(.caption2).foregroundStyle(.tertiary)
         }
         .padding(10)
+    }
+
+    private var sourceNote: String {
+        let cli = model.enabledProviders.filter { $0 != .codex }.map(\.title)
+        var notes: [String] = []
+        if !cli.isEmpty { notes.append(cli.joined(separator: " / ") + " 通过 /usage 查询用量。") }
+        if model.enabledProviders.contains(.codex) {
+            notes.append("Codex 通过 app-server 查询额度、重置时间与重置卡。")
+        }
+        return notes.joined(separator: " ")
     }
 }
 

@@ -1,6 +1,7 @@
 // Menu bar button via plain AppKit NSStatusItem. SwiftUI MenuBarExtra created the item on
 // macOS 26 but drew it empty, so the icon/title are set on the button directly here.
 import AppKit
+import Combine
 import SwiftUI
 
 @MainActor
@@ -8,7 +9,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
     private let model: AppModel
-    private var timer: Timer?
+    private var titleUpdates: AnyCancellable?
     private var globalMonitor: Any?
     private var resignObserver: NSObjectProtocol?
     private var lastClosedAt: Date = .distantPast
@@ -28,9 +29,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             b.action = #selector(toggle)
         }
         refreshTitle()
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshTitle() }
-        }
+        titleUpdates = model.$enabledProviders.combineLatest(model.$usage, model.$now)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refreshTitle() }
     }
 
     private func refreshTitle() {

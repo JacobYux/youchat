@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var status: StatusItemController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        model.start()
         status = StatusItemController(model: model)
     }
 }
@@ -26,6 +27,7 @@ enum Tab: String, CaseIterable { case groups = "Groups", usage = "Usage" }
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @State private var tab: Tab = .groups
+    @State private var showsUsageSettings = false
     var showsQuit = true   // the popover has no other way out; the window has the app menu and ⌘Q
 
     var body: some View {
@@ -43,8 +45,33 @@ struct ContentView: View {
                 }
             }
             Divider()
+            if showsUsageSettings {
+                usageSettings
+                Divider()
+            }
             footer
         }
+        .onDisappear { showsUsageSettings = false }
+    }
+
+    private var usageSettings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("至少开启一家。关闭后将停止查询，并从菜单栏和 Usage 中隐藏。")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                ForEach(Provider.allCases) { provider in
+                    let enabled = model.enabledProviders.contains(provider)
+                    Toggle(provider.title, isOn: Binding(
+                        get: { model.enabledProviders.contains(provider) },
+                        set: { model.setEnabled(provider, $0) }
+                    ))
+                    .disabled(enabled && model.enabledProviders.count == 1)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .toggleStyle(.switch).controlSize(.small)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
     /// Each tab carries its own headline number, so the other tab never has to be opened to check.
@@ -72,6 +99,11 @@ struct ContentView: View {
                     .font(.caption).foregroundStyle(.tertiary).monospacedDigit()
             }
             Spacer()
+            Button { showsUsageSettings.toggle() } label: {
+                Label("用量设置", systemImage: "gearshape").font(.caption)
+            }
+            .foregroundStyle(showsUsageSettings ? Color.accentColor : Color.secondary)
+            .help("选择要显示和查询用量的服务（⌘,）").keyboardShortcut(",")
             Button {
                 model.actionMessage = nil
                 if tab == .groups { model.refreshGroups() } else { model.refreshUsage() }
