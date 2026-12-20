@@ -27,7 +27,7 @@ import tty
 from typing import Any, Dict, List, Optional, Tuple
 
 from youchat.common import HubClient, HubError
-from youchat.runner import EXTRA_PATH, _agy_transcript_incomplete
+from youchat.runner import EXTRA_PATH, VERSIONED_INSTALLS, _agy_transcript_incomplete, newest_runnable
 from youchat.sessions import HOME, SESSION_ARG_RE, claude_running, codex_resume_ids, process_session_ids
 
 HEAVY_KINDS = {"task", "handoff", "review_request", "review"}
@@ -56,14 +56,10 @@ def _real_which(exe: str) -> str:
             cand = os.path.join(d, name)
             if os.path.isfile(cand) and os.access(cand, os.X_OK) and not _is_youchat_wrapper(cand):
                 return cand
-    if base == "codex":
-        cands = sorted(glob.glob("/opt/homebrew/Caskroom/codex/*/bin/codex"))
-        if cands:
-            return cands[-1]
-    if base == "claude":
-        cands = sorted(glob.glob(os.path.expanduser("~/.local/share/claude/versions/*")))
-        if cands:
-            return cands[-1]
+    if base in VERSIONED_INSTALLS:
+        found = newest_runnable(VERSIONED_INSTALLS[base])
+        if found:
+            return found
     return shutil.which(exe) or exe
 
 

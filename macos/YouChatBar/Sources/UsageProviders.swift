@@ -127,7 +127,7 @@ enum UsageProviders {
     }
 
     static let codexRPCInput = [
-        #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"youchat-bar","version":"0.1.0"}}}"#,
+        #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"youchat-bar","version":"0.1.1"}}}"#,
         #"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
         #"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#, ""
     ].joined(separator: "\n")

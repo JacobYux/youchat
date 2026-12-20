@@ -5,8 +5,8 @@ THIS host that have unread messages) and runs one headless turn of the member's 
   codex   exec ... resume <session> PROMPT (new: exec PROMPT)
   agy     -p PROMPT --conversation <id>  (new: without --conversation)
 
-The session runs with YOUCHAT_NAME=<member> so its youchat identity binds automatically. A session
-that is currently open somewhere on this host is never driven in parallel (reported as 'busy').
+The session runs with YOUCHAT_NAME=<member> so its youchat identity binds automatically. Open
+sessions stay on their existing delivery path, with the local queue available to opted-in Codex members.
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ EXTRA_PATH = [os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/loc
 ID_KEYS = ("session_id", "sessionId", "thread_id", "threadId", "conversation_id", "conversationId")
 TMUX_QUIET = 45.0          # s a tmux pane's screen must stay unchanged before we type into it
 TMUX_READ_TIMEOUT = 180.0  # s to wait for the agent to read its messages after the wake line was typed
+CODEX_QUEUE_READ_TIMEOUT = 75.0
 
 
 def log(*a: Any) -> None:
@@ -40,27 +41,45 @@ def search_path() -> str:
     return os.pathsep.join(parts + [p for p in EXTRA_PATH if p not in parts])
 
 
+VERSIONED_INSTALLS = {
+    "codex": "/opt/homebrew/Caskroom/codex/*/bin/codex",
+    "claude": "~/.local/share/claude/versions/*",
+}
+
+
+def newest_runnable(pattern: str) -> Optional[str]:
+    """Newest executable matching a version-directory glob.
+
+    Skips non-executable and empty files: an interrupted Claude Code auto-update leaves a 0-byte,
+    mode-0644 placeholder under versions/, which must not shadow the last good version. Sorts by
+    numeric version, since a plain string sort ranks 2.1.99 above 2.1.345.
+    """
+    import glob as _glob
+    import re as _re
+    cands = [p for p in _glob.glob(os.path.expanduser(pattern))
+             if os.path.isfile(p) and os.access(p, os.X_OK) and os.path.getsize(p) > 0]
+    if not cands:
+        return None
+    return max(cands, key=lambda p: [int(n) for n in _re.findall(r"\d+", p)])
+
+
 def which(exe: str) -> str:
     for d in search_path().split(os.pathsep):
         for name in (exe, exe + "-bin"):
             cand = os.path.join(d, name)
             if os.path.isfile(cand) and os.access(cand, os.X_OK):
                 try:
-                    if os.path.getsize(cand) < 512 and b"youchat-pty-wrapper" in open(cand, "rb").read(512):
-                        continue
+                    if os.path.getsize(cand) < 512:
+                        with open(cand, "rb") as wrapper:
+                            if b"youchat-pty-wrapper" in wrapper.read(512):
+                                continue
                 except OSError:
                     pass
                 return cand
-    if exe == "codex":
-        import glob as _glob
-        cands = sorted(_glob.glob("/opt/homebrew/Caskroom/codex/*/bin/codex"))
-        if cands:
-            return cands[-1]
-    if exe == "claude":
-        import glob as _glob
-        cands = sorted(_glob.glob(os.path.expanduser("~/.local/share/claude/versions/*")))
-        if cands:
-            return cands[-1]
+    if exe in VERSIONED_INSTALLS:
+        found = newest_runnable(VERSIONED_INSTALLS[exe])
+        if found:
+            return found
     return shutil.which(exe, path=search_path()) or exe
 
 
@@ -315,6 +334,52 @@ class Runner:
                 log("could not report wake %s (%s); retrying" % (job["wake_id"], e))
                 time.sleep(2 ** attempt)
 
+    def _wait_for_inbox_read(self, job: Dict[str, Any], timeout: float) -> bool:
+        deadline, hub = time.monotonic() + timeout, HubClient()
+        try:
+            while time.monotonic() < deadline:
+                for agent in hub.call("agents"):
+                    if agent["name"] == job["agent"] and agent["unread"] < (job.get("unread") or 1):
+                        return True
+                time.sleep(2.0)
+        except HubError:
+            pass
+        finally:
+            hub.close()
+        return False
+
+    def _drive_codex_queue(self, job: Dict[str, Any], sid: str) -> bool:
+        """Wake an opted-in, open Codex session through its local app-server queue."""
+        if (not sid or job["cli"] != "codex" or job.get("watched")
+                or (job.get("options") or {}).get("codex_queue") is not True
+                or sid not in running_session_ids()):
+            return False
+        from youchat.pty_wrap import is_session_idle
+        if not is_session_idle("codex", sid):
+            return False
+        argv = [which("codex"), "queue", "--thread", sid, "--message", job["prompt"], "--resume"]
+        cwd = job.get("cwd")
+        try:
+            result = subprocess.run(argv, cwd=cwd if cwd and os.path.isdir(cwd) else None,
+                                    env=dict(os.environ, PATH=search_path()),
+                                    capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log("wake %s: %s Codex queue command failed (%s)" % (job["wake_id"], job["agent"], type(exc).__name__))
+            return False
+        if result.returncode != 0:
+            log("wake %s: %s Codex queue rejected the wake (exit %s)"
+                % (job["wake_id"], job["agent"], result.returncode))
+            return False
+        log("wake %s: %s queued a Codex turn for the existing session" % (job["wake_id"], job["agent"]))
+        if self._wait_for_inbox_read(job, CODEX_QUEUE_READ_TIMEOUT):
+            log("wake %s: %s read its inbox after the Codex queue wake" % (job["wake_id"], job["agent"]))
+            self._done(job, 0, None, "codex queue")
+        else:
+            log("wake %s: %s Codex queue accepted the wake; inbox read not observed"
+                % (job["wake_id"], job["agent"]))
+            self._done(job, None, None, "busy")
+        return True
+
     def _should_yield_open(self, job: Dict[str, Any], sid: str) -> bool:
         cli, agent = job["cli"], job["agent"]
         if cli == "antigravity" and sid:
@@ -540,23 +605,15 @@ class Runner:
                 subprocess.run([exe, "send-keys", "-t", pane, "Enter"])
         log("wake %s: %s (%s) wake line typed into tmux pane %s (%s)" % (job["wake_id"], agent, cli, pane, sess))
         # Report once it has read its mail (the hub counts a wake that consumed nothing), not after the whole turn.
-        deadline, hub = time.time() + TMUX_READ_TIMEOUT, HubClient()
-        try:
-            while time.time() < deadline:
-                time.sleep(2.0)
-                left = next((a["unread"] for a in hub.call("agents") if a["name"] == agent), 0)
-                if left < (job.get("unread") or 1):
-                    break
-        except HubError:
-            pass
-        finally:
-            hub.close()
+        self._wait_for_inbox_read(job, TMUX_READ_TIMEOUT)
         self._done(job, 0, None, "tmux")
         return True
 
     def _run_job(self, job: Dict[str, Any]) -> None:
         agent, sid = job["agent"], job.get("session_id") or ""
         if sid and self._drive_tmux_pane(job, sid):
+            return
+        if self._drive_codex_queue(job, sid):
             return
         if self._should_yield_open(job, sid):
             self._done(job, None, None, "busy")
