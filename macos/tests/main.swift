@@ -79,6 +79,38 @@ let cfgData = try! JSONEncoder().encode(GroupsConfig(hidden: ["Youchat-Toolbar"]
 let cfg = try! JSONDecoder().decode(GroupsConfig.self, from: cfgData)
 check(cfg.hidden.contains("Youchat-Toolbar") && cfg.remoteHosts == ["macmini"], "GroupsConfig round-trip")
 
+let legacy = try! JSONDecoder().decode(GroupsConfig.self, from: Data(#"{"remoteHosts":[],"hidden":[]}"#.utf8))
+check(legacy.showsLocal && legacy.hosts(defaults: ["macmini"]) == ["macmini"], "legacy sources")
+let scoped = GroupsConfig(hidden: ["ANDAIR"], remoteHosts: ["macmini", "nx-hafs-dev", "macmini"], includeLocal: false,
+                          useDefaultHosts: false, readOnlyHubs: ["nx-hafs-dev": ReadOnlyHub(socketName: "example.sock", via: "macmini")])
+check(scoped.hosts(defaults: []) == ["macmini","nx-hafs-dev"], "deduplicate sources")
+let scopedRoundtrip = try! JSONDecoder().decode(GroupsConfig.self, from: JSONEncoder().encode(scoped))
+check(scopedRoundtrip == scoped && !scopedRoundtrip.showsLocal, "persist source selection")
+let scopedModel = AppModel(cachedUsage: [])
+var selected = scoped
+selected.remoteHosts = scoped.hosts(defaults: [])
+scopedModel.configureGroups(selected, cache: ["macmini":snap, "nx-hafs-dev":snap, "macbook":snap])
+let nx = "nx-hafs-dev"
+let source = scoped.readOnlyHubs?[nx]
+check(scopedModel.visibleTeams.map(\.id) == ["macmini:ANDAIR"], "reject stale default hub snapshot for dedicated socket")
+check(scopedModel.isCached("macmini") && !scopedModel.canManage("macmini"), "offline cache cannot act as live hub")
+check(!scopedModel.canManage(nil) && !scopedModel.canManage("macbook"), "local and excluded sources disabled")
+scopedModel.receivedSnapshot(snap, host: nx, source: source)
+check(scopedModel.visibleTeams.map(\.id) == ["macmini:ANDAIR", "nx-hafs-dev:ANDAIR"], "same local name cannot hide remote teams")
+check(scopedModel.persistableRemoteCache[nx] == nil && !scopedModel.canManage(nx), "dedicated source remains read-only and uncached")
+scopedModel.receivedSnapshot(nil, host: nx, source: source)
+check(scopedModel.remoteErrors[nx] == "暂未连接" && scopedModel.visibleTeams.map(\.id) == ["macmini:ANDAIR"], "drop NX on failure")
+scopedModel.receivedSnapshot(snap, host: nx, source: nil)
+check(scopedModel.visibleTeams.count == 1, "reject late response from other socket")
+scopedModel.receivedSnapshot(snap, host: "macmini", source: nil)
+check(scopedModel.canManage("macmini") && !scopedModel.isCached("macmini"), "fresh normal host enabled")
+scopedModel.receivedSnapshot(nil, host: "macmini", source: nil)
+check(scopedModel.isCached("macmini") && !scopedModel.canManage("macmini"), "offline normal host guarded after failure")
+let localOnly = GroupsConfig(useDefaultHosts: false)
+check(localOnly.hosts(defaults: ["macbook"]).isEmpty, "no implicit remote hosts when opted out")
+scopedModel.configureGroups(localOnly, cache: ["macbook":snap])
+check(scopedModel.visibleTeams.isEmpty, "removed hosts drop out")
+
 func waitForStart(_ signal: DispatchSemaphore) async -> Bool {
     await withCheckedContinuation { continuation in
         DispatchQueue.global().async {

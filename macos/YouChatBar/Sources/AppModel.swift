@@ -17,9 +17,29 @@ final class AppModel: ObservableObject {
     @Published private(set) var refreshing: [Provider: Task<Void, Never>] = [:]
     @Published var now: Date = Date()
 
+    private var groupsConfig = GroupsConfig()
+    private var groupRefreshRunning = false
+    func isReadOnly(_ host: String?) -> Bool {
+        guard let host else { return false }
+        return groupsConfig.readOnlyHubs?[host] != nil
+    }
     private var localTeams: [Team] = []
     private var localRecent: [String: [Message]] = [:]
     private var remoteCache: [String: RemoteSnapshot] = [:]
+    // Dedicated sockets can share an SSH hostname with an unrelated legacy database.
+    // Never restore or persist these read-only snapshots under a bare host key.
+    var persistableRemoteCache: [String: RemoteSnapshot] {
+        remoteCache.filter { !isReadOnly($0.key) }
+    }
+    private var liveHosts: Set<String> = []
+    func isCached(_ host: String?) -> Bool {
+        guard let host else { return false }
+        return !liveHosts.contains(host)
+    }
+    func canManage(_ host: String?) -> Bool {
+        guard let host else { return groupsConfig.showsLocal }
+        return remoteHosts.contains(host) && !isReadOnly(host) && liveHosts.contains(host)
+    }
     private var pendingDeletes: Set<String> = []
     private var timers: [Timer] = []
     static let usageInterval: TimeInterval = 15 * 60
@@ -43,10 +63,7 @@ final class AppModel: ObservableObject {
 
     func start() {
         let cfg = Self.loadGroupsConfig()
-        hiddenGroups = cfg.hidden
-        remoteHosts = cfg.remoteHosts
-        remoteCache = Self.loadRemoteCache()
-        rebuildMergedGroups()
+        configureGroups(cfg, cache: Self.loadRemoteCache())
         refreshGroups()
         refreshUsage()
         timers.append(Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
@@ -76,16 +93,27 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: groups
+    func configureGroups(_ cfg: GroupsConfig, cache: [String: RemoteSnapshot]) {
+        groupsConfig = cfg
+        hiddenGroups = cfg.hidden
+        remoteHosts = cfg.remoteHosts
+        remoteCache = cache.filter { remoteHosts.contains($0.key) && !isReadOnly($0.key) }
+        liveHosts.removeAll()
+        remoteErrors = [:]
+        if !cfg.showsLocal { hubError = nil }
+        rebuildMergedGroups()
+    }
+
     var visibleTeams: [Team] { teams.filter { !isHidden($0) } }
     var hiddenTeams: [Team] { teams.filter { isHidden($0) } }
 
     func isHidden(_ team: Team) -> Bool {
-        hiddenGroups.contains(team.id) || hiddenGroups.contains(team.name)
+        hiddenGroups.contains(team.id)
     }
 
     private func rebuildMergedGroups() {
-        var allTeams = localTeams.filter { !pendingDeletes.contains($0.id) }
-        var allRecent = localRecent
+        var allTeams = (groupsConfig.showsLocal ? localTeams : []).filter { !pendingDeletes.contains($0.id) }
+        var allRecent = groupsConfig.showsLocal ? localRecent : [:]
         for host in remoteHosts {
             guard let snap = remoteCache[host] else { continue }
             let tagged = snap.teams.map { t -> Team in var c = t; c.sshHost = host; return c }
@@ -97,40 +125,58 @@ final class AppModel: ObservableObject {
         recent = allRecent
     }
 
+    func receivedSnapshot(_ snapshot: RemoteSnapshot?, host: String, source: ReadOnlyHub?) {
+        guard remoteHosts.contains(host), groupsConfig.readOnlyHubs?[host] == source else { return }
+        if var filtered = snapshot {
+            filtered.teams.removeAll { pendingDeletes.contains($0.id) }
+            remoteCache[host] = filtered
+            liveHosts.insert(host)
+            remoteErrors.removeValue(forKey: host)
+            groupsUpdated = Date()
+        } else {
+            liveHosts.remove(host)
+            if source != nil { remoteCache.removeValue(forKey: host) }
+            remoteErrors[host] = "暂未连接"
+        }
+        rebuildMergedGroups()
+    }
+
     func refreshGroups() {
+        guard !groupRefreshRunning else { return }
+        groupRefreshRunning = true
         let hosts = remoteHosts
+        let sources = groupsConfig.readOnlyHubs ?? [:]
+        let includeLocal = groupsConfig.showsLocal
         Task.detached {
-            let hub = HubClient()
-            do {
-                let lTeams = try hub.teams()
-                let lMsgs = (try? hub.recentMessages(limit: 500)) ?? []
-                let lRecent = Self.attribute(lMsgs, to: lTeams)
-                await MainActor.run {
-                    self.localTeams = lTeams.filter { !self.pendingDeletes.contains($0.id) }
-                    self.localRecent = lRecent
-                    self.hubError = nil
-                    self.groupsUpdated = Date()
-                    self.rebuildMergedGroups()
+            if includeLocal {
+                let hub = HubClient()
+                do {
+                    let lTeams = try hub.teams()
+                    let lMsgs = (try? hub.recentMessages(limit: 500)) ?? []
+                    let lRecent = Self.attribute(lMsgs, to: lTeams)
+                    await MainActor.run {
+                        self.localTeams = lTeams.filter { !self.pendingDeletes.contains($0.id) }
+                        self.localRecent = lRecent
+                        self.hubError = nil
+                        self.groupsUpdated = Date()
+                        self.rebuildMergedGroups()
+                    }
+                } catch {
+                    await MainActor.run { self.hubError = "\(error)" }
                 }
-            } catch {
-                await MainActor.run { self.hubError = "\(error)" }
             }
             for host in hosts {
                 do {
-                    let snap = try HubClient.fetchRemote(host: host)
+                    let snap = try HubClient.fetchRemote(host: host, source: sources[host])
                     await MainActor.run {
-                        var filtered = snap
-                        filtered.teams.removeAll { self.pendingDeletes.contains($0.id) }
-                        self.remoteCache[host] = filtered
-                        self.remoteErrors.removeValue(forKey: host)
-                        self.groupsUpdated = Date()
-                        self.rebuildMergedGroups()
-                        Self.saveRemoteCache(self.remoteCache)
+                        self.receivedSnapshot(snap, host: host, source: sources[host])
+                        Self.saveRemoteCache(self.persistableRemoteCache)
                     }
                 } catch {
-                    await MainActor.run { self.remoteErrors[host] = "\(error)" }
+                    await MainActor.run { self.receivedSnapshot(nil, host: host, source: sources[host]) }
                 }
             }
+            await MainActor.run { self.groupRefreshRunning = false }
         }
     }
 
@@ -147,7 +193,7 @@ final class AppModel: ObservableObject {
     }
 
     func lastActive(_ team: Team) -> Date? {
-        (recent[team.id] ?? recent[team.name])?.first.map { Date(timeIntervalSince1970: $0.created_at) }
+        recent[team.id]?.first.map { Date(timeIntervalSince1970: $0.created_at) }
     }
 
     // MARK: usage
@@ -226,6 +272,7 @@ final class AppModel: ObservableObject {
     @Published var actionMessage: String? = nil
 
     func open(_ m: Member, sshHost: String? = nil) {
+        guard canManage(sshHost) else { return }
         guard let exe = UsageProviders.which("youchat") else {
             actionMessage = "youchat not found in PATH"; return
         }
@@ -239,6 +286,7 @@ final class AppModel: ObservableObject {
     }
 
     func openGroup(_ team: Team) {
+        guard canManage(team.sshHost) else { return }
         guard let exe = UsageProviders.which("youchat") else {
             actionMessage = "youchat not found in PATH"; return
         }
@@ -254,17 +302,18 @@ final class AppModel: ObservableObject {
     func toggleHide(_ team: Team) {
         if isHidden(team) {
             hiddenGroups.remove(team.id)
-            hiddenGroups.remove(team.name)
             actionMessage = "已恢复显示 \(team.name)"
         } else {
             hiddenGroups.insert(team.id)
             actionMessage = "已隐藏 \(team.name)"
         }
         if hiddenTeams.isEmpty { showHidden = false }
-        Self.saveGroupsConfig(GroupsConfig(hidden: hiddenGroups, remoteHosts: remoteHosts))
+        groupsConfig.hidden = hiddenGroups
+        Self.saveGroupsConfig(groupsConfig)
     }
 
     func deleteGroup(_ team: Team) {
+        guard canManage(team.sshHost) else { return }
         let tid = team.id
         let name = team.name
         let host = team.sshHost
@@ -272,10 +321,10 @@ final class AppModel: ObservableObject {
         localTeams.removeAll { $0.id == tid }
         if let h = host { remoteCache[h]?.teams.removeAll { $0.name == name } }
         hiddenGroups.remove(tid)
-        hiddenGroups.remove(name)
         rebuildMergedGroups()
-        Self.saveGroupsConfig(GroupsConfig(hidden: hiddenGroups, remoteHosts: remoteHosts))
-        Self.saveRemoteCache(remoteCache)
+        groupsConfig.hidden = hiddenGroups
+        Self.saveGroupsConfig(groupsConfig)
+        Self.saveRemoteCache(persistableRemoteCache)
         Task.detached {
             do {
                 if let h = host, !h.isEmpty {
@@ -288,7 +337,7 @@ final class AppModel: ObservableObject {
                     self.localTeams.removeAll { $0.id == tid }
                     if let h = host { self.remoteCache[h]?.teams.removeAll { $0.name == name } }
                     self.rebuildMergedGroups()
-                    Self.saveRemoteCache(self.remoteCache)
+                    Self.saveRemoteCache(self.persistableRemoteCache)
                     self.actionMessage = "已删除小组 \(name)"
                 }
             } catch {
@@ -309,7 +358,7 @@ final class AppModel: ObservableObject {
         let dflHosts = HubClient.defaultRemoteHosts()
         if let d = try? Data(contentsOf: groupsConfigURL),
            var cfg = try? JSONDecoder().decode(GroupsConfig.self, from: d) {
-            if cfg.remoteHosts.isEmpty && !dflHosts.isEmpty { cfg.remoteHosts = dflHosts }
+            cfg.remoteHosts = cfg.hosts(defaults: dflHosts)
             return cfg
         }
         let initial = GroupsConfig(hidden: ["Youchat-Toolbar"], remoteHosts: dflHosts)

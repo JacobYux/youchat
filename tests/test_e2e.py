@@ -327,6 +327,17 @@ class E2E(unittest.TestCase):
         return subprocess.run([sys.executable, "-m", "youchat"] + list(args), env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
 
+    def test_attach_only_remote(self):
+        path = os.path.join(self.home, "attach-only.json")
+        with open(path, "w") as f:
+            json.dump({"testhost": {"PAIR": "yc-PAIR", "BAD": "-x;echo"}}, f)
+        self.addCleanup(os.unlink, path)
+        for flag, prefix in (("--cc", "tmux -CC"), ("--no-cc", "tmux")):
+            r = self._cli("open", "PAIR", "--ssh", "testhost", "--print", flag)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.decode().strip(), "ssh -t testhost '%s attach-session -t yc-PAIR'" % prefix)
+        self.assertNotEqual(self._cli("open", "BAD", "--ssh", "testhost", "--print").returncode, 0)
+
     def test_open_group_cli_and_ssh(self):
         lead = self.agent("G-LEAD")
         lead.close()

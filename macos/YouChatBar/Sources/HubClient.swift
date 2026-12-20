@@ -123,6 +123,7 @@ def call(op,a={}):
 try:
  ts,ms=call('teams'),call('log',{'limit':500})
 except Exception:
+ if os.environ.get("YOUCHAT_PANEL_SOCKET_ONLY"):raise
  p=os.path.expanduser(os.environ.get('YOUCHAT_HOME') or '~/.youchat')+'/hub.db'
  if not os.path.exists(p):ts,ms=[],[]
  else:
@@ -134,10 +135,25 @@ except Exception:
 print('YOUCHAT_JSON:'+json.dumps({'teams':ts,'messages':ms}))
 """#
 
-    static func fetchRemote(host: String, timeout: TimeInterval = 8) throws -> RemoteSnapshot {
-        let b64 = Data(remoteDumpPy.utf8).base64EncodedString()
-        let cmd = "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH\"; youchat hub --daemon >/dev/null 2>&1 || true; python3 -c \"import base64;exec(base64.b64decode('\(b64)'))\""
-        let out = try UsageProviders.run("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", host, cmd], timeout: timeout)
+    static func fetchRemote(host: String, source: ReadOnlyHub? = nil, timeout: TimeInterval = 8) throws -> RemoteSnapshot {
+        var ssh = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
+        var py = remoteDumpPy
+        var startup = "youchat hub --daemon >/dev/null 2>&1 || true; "
+        if let source {
+            // A dedicated socket must never fall back to the host's default hub or database.
+            for value in [host, source.socketName] + [source.via].compactMap({ $0 }) {
+                guard value.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9._-]*$"#, options: .regularExpression) != nil else {
+                    throw HubError.rejected("Invalid read-only hub name")
+                }
+            }
+            ssh += ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no"]
+            if let via = source.via { ssh += ["-J", via] }
+            startup = ""
+            py = "import os\nos.environ['YOUCHAT_PANEL_SOCKET_ONLY']='1'\nos.environ['YOUCHAT_SOCK']='/tmp/youchat-%d/\(source.socketName)'%os.getuid()\n" + py
+        }
+        let b64 = Data(py.utf8).base64EncodedString()
+        let cmd = "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH\"; \(startup)python3 -c \"import base64;exec(base64.b64decode('\(b64)'))\""
+        let out = try UsageProviders.run("/usr/bin/ssh", ssh + [host, cmd], timeout: timeout)
         guard let line = out.components(separatedBy: .newlines).first(where: { $0.hasPrefix("YOUCHAT_JSON:") }) else {
             let err = out.trimmingCharacters(in: .whitespacesAndNewlines)
             throw HubError.unavailable(err.isEmpty ? "ssh \(host) failed" : String(err.prefix(160)))

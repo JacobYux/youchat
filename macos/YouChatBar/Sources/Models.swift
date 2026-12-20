@@ -38,6 +38,22 @@ struct Message: Codable, Identifiable, Hashable {
 struct GroupsConfig: Codable, Hashable {
     var hidden: Set<String> = []
     var remoteHosts: [String] = []
+    // nil preserves the behavior of pre-0.1.2 configurations.
+    var includeLocal: Bool?
+    var useDefaultHosts: Bool?
+    var readOnlyHubs: [String: ReadOnlyHub]?
+
+    var showsLocal: Bool { includeLocal ?? true }
+    func hosts(defaults: [String]) -> [String] {
+        let selected = remoteHosts.isEmpty && useDefaultHosts != false ? defaults : remoteHosts
+        var seen = Set<String>()
+        return selected.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+}
+
+struct ReadOnlyHub: Codable, Hashable {
+    let socketName: String
+    var via: String?
 }
 
 struct RemoteSnapshot: Codable, Hashable {

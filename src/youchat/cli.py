@@ -640,6 +640,28 @@ def cmd_open(a: argparse.Namespace) -> None:
     if not raw and not team_opt:
         raise SystemExit("specify a team or member name to open")
     ssh_host = getattr(a, "ssh", None)
+    # Explicit attach-only routes must never fall through to a second agent launch.
+    if ssh_host and (not raw or not team_opt):
+        try:
+            with open(os.path.join(home_dir(), "attach-only.json"), encoding="utf-8") as f:
+                routes = json.load(f)
+        except FileNotFoundError:
+            routes = {}
+        session = routes.get(ssh_host, {}).get(team_opt or raw)
+        if session is not None:
+            if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", x) for x in (ssh_host, session)):
+                raise SystemExit("invalid attach-only route")
+            if a.tail:
+                raise SystemExit("--tail is unavailable for attach-only groups")
+            term = _resolve_terminal(a.terminal, group=True)
+            cc = a.cc if a.cc is not None else term == "iterm"
+            attach = "tmux " + ("-CC " if cc else "") + "attach-session -t " + session
+            cmd = "ssh -t " + ssh_host + " " + shlex.quote(attach)
+            if a.print or sys.platform != "darwin":
+                print(cmd)
+            else:
+                _open_terminal_window(term, cmd, session, keep_shell=False)
+            return
     prefer_local = bool(getattr(a, "print", False))
     if (not raw and team_opt) or (force_group and not team_opt):
         tname = team_opt or raw
