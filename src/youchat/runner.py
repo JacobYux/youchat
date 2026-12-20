@@ -63,6 +63,36 @@ def newest_runnable(pattern: str) -> Optional[str]:
     return max(cands, key=lambda p: [int(n) for n in _re.findall(r"\d+", p)])
 
 
+def codex_install(candidate: str) -> str:
+    """Prefer a complete, managed Codex install on macOS when PATH points at the Cask.
+    Keep explicit paths, other platforms and non-Homebrew installations intact.
+    """
+    if sys.platform != "darwin" or "/Caskroom/codex/" not in os.path.realpath(candidate):
+        return candidate
+    root = os.path.expanduser("~/.codex/packages/app-server-daemon")
+    bindir = os.path.realpath(os.path.join(root, "current", "bin"))
+    releases = os.path.realpath(os.path.join(root, "releases")) + os.sep
+    if not bindir.startswith(releases):
+        return candidate
+    # Keep binary and tool host together; do not select a stale daemon package.
+    version = os.path.basename(os.path.dirname(os.path.dirname(os.path.realpath(candidate))))
+    if not os.path.basename(os.path.dirname(bindir)).startswith(version + "-"):
+        return candidate
+    for name in ("codex", "codex-code-mode-host"):
+        p = os.path.join(bindir, name)
+        if not os.path.isfile(p) or not os.access(p, os.X_OK) or not os.path.getsize(p):
+            return candidate
+        try:
+            check = subprocess.run(["/usr/bin/codesign", "--verify", "--strict",
+                                    '-R=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"', p],
+                                   capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return candidate
+        if check.returncode:
+            return candidate
+    return os.path.join(bindir, "codex")
+
+
 def which(exe: str) -> str:
     for d in search_path().split(os.pathsep):
         for name in (exe, exe + "-bin"):
@@ -75,11 +105,11 @@ def which(exe: str) -> str:
                                 continue
                 except OSError:
                     pass
-                return cand
+                return codex_install(cand) if exe == "codex" else cand
     if exe in VERSIONED_INSTALLS:
         found = newest_runnable(VERSIONED_INSTALLS[exe])
         if found:
-            return found
+            return codex_install(found) if exe == "codex" else found
     return shutil.which(exe, path=search_path()) or exe
 
 

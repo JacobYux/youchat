@@ -27,7 +27,7 @@ import tty
 from typing import Any, Dict, List, Optional, Tuple
 
 from youchat.common import HubClient, HubError
-from youchat.runner import EXTRA_PATH, VERSIONED_INSTALLS, _agy_transcript_incomplete, newest_runnable
+from youchat.runner import codex_install, EXTRA_PATH, VERSIONED_INSTALLS, _agy_transcript_incomplete, newest_runnable
 from youchat.sessions import HOME, SESSION_ARG_RE, claude_running, codex_resume_ids, process_session_ids
 
 HEAVY_KINDS = {"task", "handoff", "review_request", "review"}
@@ -55,11 +55,11 @@ def _real_which(exe: str) -> str:
         for name in (base, base + "-bin"):
             cand = os.path.join(d, name)
             if os.path.isfile(cand) and os.access(cand, os.X_OK) and not _is_youchat_wrapper(cand):
-                return cand
+                return codex_install(cand) if base == "codex" else cand
     if base in VERSIONED_INSTALLS:
         found = newest_runnable(VERSIONED_INSTALLS[base])
         if found:
-            return found
+            return codex_install(found) if base == "codex" else found
     return shutil.which(exe) or exe
 
 
@@ -274,12 +274,10 @@ def _watcher_loop(master_fd: int, proc: subprocess.Popen, cli_kind: str,
         if not agent:
             time.sleep(2.0)
             continue
-        if last_inject > 0.0 and (time.time() - last_inject >= 25.0) and is_session_idle(cli_kind, sid):
-            last_seq = 0
         try:
-            msgs = watcher.call("watch", {"agent": agent, "after_seq": last_seq, "timeout": 10}, timeout=20)
+            msgs = watcher.call("watch", {"agent": agent, "after_seq": last_seq,
+                                          "timeout": 10, "pty": True}, timeout=20)
         except HubError:
-            last_seq = 0
             time.sleep(3.0)
             continue
         if not msgs:
@@ -302,20 +300,21 @@ def _watcher_loop(master_fd: int, proc: subprocess.Popen, cli_kind: str,
         if proc.poll() is not None or state["stop"]:
             break
 
-        # Re-check via watch(after_seq=0, timeout=0) if messages are still unread
-        try:
-            still_unread = watcher.call("watch", {"agent": agent, "after_seq": 0, "timeout": 0}, timeout=5)
-        except HubError:
-            continue
-        if not still_unread:
-            last_seq = max(last_seq, max(int(m["seq"]) for m in msgs))
-            continue
-
         # The child may have switched sessions while we waited for its terminal to become idle.
         current_agent, current_sid, boost = _resolve_identity(hub, proc.pid, cli_kind, args)
         if (current_agent, current_sid) != watching:
             continue
 
+        # Claim atomically across terminals and reconnects; a lost reply must not burn a second turn.
+        try:
+            still_unread = watcher.call("pty_claim", {"agent": agent, "session_id": sid,
+                                                       "ids": [m["id"] for m in msgs]}, timeout=5)
+        except HubError:
+            time.sleep(3.0)
+            continue
+        last_seq = max(int(m["seq"]) for m in msgs)
+        if not still_unread:
+            continue
         heavy = any(m.get("kind") in HEAVY_KINDS for m in still_unread)
         senders = ", ".join(sorted({m.get("sender") or "?" for m in still_unread}))
         prompt = wake_line(agent, len(still_unread), senders, boost=cli_kind == "antigravity" and boost and heavy)
@@ -366,6 +365,28 @@ def unidentified_member_hint(cli_kind: str, args: List[str], hub: Optional[HubCl
             "[youchat] 请退出后运行 `youchat open %s`，或在这里用 `%s` 启动。\n" % (name, team, resume))
 
 
+def codex_member_args(args: List[str], env: Dict[str, str]) -> List[str]:
+    """A shared app-server cannot safely inherit a single member's MCP identity."""
+    if sys.platform != "darwin" or any(a == "--remote" or a.startswith("--remote=") for a in args):
+        return args
+    ids = codex_resume_ids(args)
+    if len(ids) == 1:
+        hub = HubClient()
+        try:
+            owner = hub.call("whois_session", {"session_ids": ids}, timeout=3)
+        except HubError:
+            owner = {}
+        finally:
+            hub.close()
+        if owner.get("team") and owner.get("agent"):
+            if env.get("YOUCHAT_NAME") and env["YOUCHAT_NAME"] != owner["agent"]:
+                raise SystemExit("youchat: conflicting Codex session owner; check the team binding")
+            env["YOUCHAT_NAME"] = owner["agent"]
+    if env.get("YOUCHAT_NAME") and "--no-daemon" not in args:
+        return ["--no-daemon"] + args
+    return args
+
+
 def run_pty(argv: List[str]) -> int:
     if not argv:
         raise SystemExit("usage: youchat pty <agy|codex|claude> [args...]")
@@ -385,10 +406,11 @@ def run_pty(argv: List[str]) -> int:
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
     orig_termios = termios.tcgetattr(stdin_fd)
+    env = dict(os.environ, YOUCHAT_IN_PTY="1")
+    if cli_kind == "codex":
+        args = codex_member_args(args, env)
     master_fd, slave_fd = pty.openpty()
     _copy_winsize(stdin_fd, master_fd)
-
-    env = dict(os.environ, YOUCHAT_IN_PTY="1")
     proc = subprocess.Popen([exe] + args, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
                             env=env, close_fds=True)
     os.close(slave_fd)

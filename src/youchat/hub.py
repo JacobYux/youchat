@@ -54,6 +54,11 @@ CREATE TABLE IF NOT EXISTS deliveries (
     PRIMARY KEY (message_id, recipient)
 );
 CREATE INDEX IF NOT EXISTS deliveries_unread ON deliveries(recipient, read_at);
+CREATE TABLE IF NOT EXISTS pty_notices (
+    recipient TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (recipient, message_id)
+);
 CREATE TABLE IF NOT EXISTS teams (
     name       TEXT PRIMARY KEY,
     charter    TEXT NOT NULL DEFAULT '',
@@ -626,6 +631,11 @@ class Hub:
             if unread == 0:
                 self.busy_streak.pop(a, None)  # caught up: the next message starts a fresh back-off
                 continue
+            if not self.db.execute(
+                "SELECT 1 FROM deliveries d WHERE d.recipient=? AND d.read_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM pty_notices p WHERE p.recipient=d.recipient "
+                "AND p.message_id=d.message_id) LIMIT 1", (a,)).fetchone():
+                continue
             if a in self.online or self._is_watched(a, now):
                 age = self._oldest_unread_age(a, now)
                 grace = 60.0 if self._is_watched(a, now) else 15.0
@@ -757,7 +767,36 @@ class Hub:
             d["running"] = d["agent"] in self.leases and self.leases[d["agent"]]["wake_id"] == d["id"]
         return out
 
-    async def op_watch(self, conn: Conn, agent: str, after_seq: int = 0, timeout: float = 50) -> List[Dict[str, Any]]:
+    def op_pty_claim(self, conn: Conn, agent: str, session_id: str, ids: List[str]) -> List[Dict[str, Any]]:
+        """Grant one PTY notification per delivery. Inbox reads are a separate event."""
+        if conn.watching != agent or not ids or len(ids) > 50:
+            return []
+        rows = self.db.execute(
+            "SELECT agent,session_id,cli FROM members WHERE agent=? OR (session_id=? AND session_id!='')",
+            (agent, session_id)).fetchall()
+        if any(n != agent or (sid and sid != session_id) for n, sid, _ in rows):
+            return []
+        if any(cli == "codex" for _, _, cli in rows) and not any(
+                c.kind == "codex" for c in self.online.get(agent, ())):
+            raise ValueError("Codex member MCP identity is not online")
+        claimed = []
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            for mid in ids:
+                msg = self.db.execute(
+                    "SELECT m.id,m.seq,m.sender,m.kind FROM messages m JOIN deliveries d ON m.id=d.message_id "
+                    "WHERE m.id=? AND d.recipient=? AND d.read_at IS NULL", (mid, agent)).fetchone()
+                if msg and self.db.execute("INSERT OR IGNORE INTO pty_notices VALUES(?,?)",
+                                           (agent, mid)).rowcount:
+                    claimed.append(dict(msg))
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+        return claimed
+
+    async def op_watch(self, conn: Conn, agent: str, after_seq: int = 0, timeout: float = 50,
+                       pty: bool = False) -> List[Dict[str, Any]]:
         """Unread messages of `agent` newer than after_seq, waiting up to timeout. Does NOT mark them
         read: used to push notifications into a live session, which then reads them via inbox."""
         alias_map = {
@@ -787,8 +826,10 @@ class Hub:
                     conn.stale_seq = None
             rows = self.db.execute(
                 "SELECT m.* FROM deliveries d JOIN messages m ON m.id = d.message_id "
-                "WHERE d.recipient=? AND d.read_at IS NULL AND m.seq>? ORDER BY m.seq LIMIT 50",
-                (agent, seq)).fetchall()
+                "WHERE d.recipient=? AND d.read_at IS NULL AND m.seq>? "
+                "AND (?=0 OR NOT EXISTS (SELECT 1 FROM pty_notices p WHERE p.recipient=d.recipient "
+                "AND p.message_id=d.message_id)) ORDER BY m.seq LIMIT 50",
+                (agent, seq, int(pty))).fetchall()
             out = [dict(r) for r in rows]
             if out and conn.stale_seq is not None:
                 conn.stale_hwm = max(conn.stale_hwm, max(int(m["seq"]) for m in out))
