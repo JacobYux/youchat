@@ -105,13 +105,13 @@ class E2E(unittest.TestCase):
             a.call("send", {"to": "nobody", "body": "x"})
         self.assertIn("unknown recipient", str(cm.exception))
 
-    def test_wait_wakes_up(self):
+    def test_push_notifies_without_consuming(self):
         a, b = self.agent("a3"), self.agent("b3")
         got = {}
 
         def waiter():
             t0 = time.time()
-            got["res"] = b.call("wait", {"timeout": 10}, timeout=20)
+            got["res"] = b.call("watch", {"agent": "b3", "timeout": 10}, timeout=20)
             got["dt"] = time.time() - t0
 
         th = threading.Thread(target=waiter)
@@ -119,7 +119,10 @@ class E2E(unittest.TestCase):
         time.sleep(0.5)
         a.call("send", {"to": "b3", "body": "wake up"})
         th.join(15)
-        self.assertEqual(got["res"]["messages"][0]["body"], "wake up")
+        self.assertEqual(got["res"][0]["body"], "wake up")
+        with self.assertRaises(HubError):
+            b.call("wait", {"timeout": 1})
+        self.assertEqual(b.call("inbox")["messages"][0]["body"], "wake up")
         self.assertLess(got["dt"], 5)
 
     def test_broadcast_and_unread_counter(self):
@@ -163,6 +166,8 @@ class E2E(unittest.TestCase):
             self.assertEqual(target.call("inbox")["messages"][0]["sender"], "mcp6")
             target.call("send", {"to": "mcp6", "body": "pong"})
             r = rpc(5, "tools/call", {"name": "wait_for_message", "arguments": {"timeout_seconds": 5}})
+            self.assertTrue(r["result"]["isError"])
+            r = rpc(55, "tools/call", {"name": "check_inbox", "arguments": {}})
             self.assertIn("pong", r["result"]["content"][0]["text"])
             agents = rpc(6, "tools/call", {"name": "list_agents", "arguments": {}})
             self.assertIn("mcp6 (you)", agents["result"]["content"][0]["text"])

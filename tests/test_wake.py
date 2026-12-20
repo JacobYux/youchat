@@ -99,7 +99,8 @@ class Wake(unittest.TestCase):
     def wait_reply(self, timeout=20):
         deadline = time.time() + timeout
         while time.time() < deadline:
-            msgs = self.lead.call("wait", {"timeout": 5}, timeout=15)["messages"]
+            self.lead.call("watch", {"agent": self.lead.name, "timeout": 5}, timeout=15)
+            msgs = self.lead.call("inbox")["messages"]
             if msgs:
                 return msgs
         self.fail("no reply within %ss; runner log:\n%s" % (timeout, open(os.path.join(self.tmp, "runner.log")).read()))
@@ -154,7 +155,8 @@ class Wake(unittest.TestCase):
         deadline = time.time() + 25
         notice = None
         while time.time() < deadline and not notice:
-            msgs = human.call("wait", {"timeout": 5}, timeout=15)["messages"]
+            human.call("watch", {"agent": human.name, "timeout": 5}, timeout=15)
+            msgs = human.call("inbox")["messages"]
             notice = next((m for m in msgs if m["sender"] == "youchat"), None)
         self.assertIsNotNone(notice, "no suspension notice")
         self.assertEqual(notice["kind"], "ask_human")
@@ -184,7 +186,8 @@ class Wake(unittest.TestCase):
         self.lead.call("send", {"to": "W-DEAD", "body": "doomed"})
         deadline, notice = time.time() + 20, None
         while time.time() < deadline and not notice:
-            msgs = human.call("wait", {"timeout": 5}, timeout=15)["messages"]
+            human.call("watch", {"agent": human.name, "timeout": 5}, timeout=15)
+            msgs = human.call("inbox")["messages"]
             notice = next((m for m in msgs if m["sender"] == "youchat" and "W-DEAD" in m["body"]), None)
         self.assertIsNotNone(notice)
         self.assertIn("did not finish", notice["body"])

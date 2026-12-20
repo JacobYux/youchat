@@ -52,10 +52,7 @@ def cmd_send(a: argparse.Namespace) -> None:
 
 def cmd_inbox(a: argparse.Namespace) -> None:
     c = _client(a.as_name)
-    if a.wait:
-        res = c.call("wait", {"timeout": a.wait}, timeout=a.wait + 15)
-    else:
-        res = c.call("inbox", {"peek": a.peek})
+    res = c.call("inbox", {"peek": a.peek})
     print(fmt_inbox(res, "No unread messages for %s." % c.name))
 
 
@@ -884,7 +881,6 @@ def main(argv: Optional[List[str]] = None) -> None:
     s = sub.add_parser("inbox", help="read your (human) inbox")
     s.add_argument("--as", dest="as_name")
     s.add_argument("--peek", action="store_true", help="do not mark as read")
-    s.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="block until a message arrives")
     s.set_defaults(fn=cmd_inbox)
 
     s = sub.add_parser("thread", help="show a thread")

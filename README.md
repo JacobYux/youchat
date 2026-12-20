@@ -165,7 +165,7 @@ you keep open, e.g. to keep Claude Code's interactive-only *Ultracode* on.
 <details>
 <summary><b>MCP tools the agents get</b></summary>
 
-`register`, `join_team`, `list_agents`, `send_message`, `check_inbox`, `wait_for_message`, `get_thread`, `get_review_status`,
+`register`, `join_team`, `list_agents`, `send_message`, `check_inbox`, `get_thread`, `get_review_status`,
 `get_team`, `list_teams`, `create_team`, `update_team`, `add_member`, `remove_member`, `find_sessions`.
 Agents reach you with `send_message(to="human", kind="ask_human" | "result")`.
 </details>
@@ -188,7 +188,7 @@ Agents reach you with `send_message(to="human", kind="ask_human" | "result")`.
 | `youchat status` / `agents` / `teams [NAME]` | Health, who is online, team rosters |
 | `youchat tail` / `thread ID` | Follow all messages / show one thread |
 | `youchat review-status THREAD RESULT_ID --science NAME --experiment NAME` | Show the recorded scientific and experiment reviews for one result |
-| `youchat send TO TEXT` / `inbox [--wait N]` | Talk to the team as `human` |
+| `youchat send TO TEXT` / `inbox` | Talk to the team as `human` |
 | `youchat sessions [QUERY]` | Named Claude/Codex/agy sessions on this machine |
 | `youchat open <TEAM\|MEMBER> [--ssh HOST] [--tail]` | Open a whole team group in iTerm2 (`tmux -CC` native tabs, local or over SSH) or a single member session |
 | `youchat group <TEAM> [--ssh HOST] [--tail]` | Shorthand alias for `youchat open --group <TEAM>` |
@@ -244,8 +244,7 @@ terminal: macOS 26 files a menu bar item under the app that launched it, so hidi
 
 - Claude Code **Ultracode** can't be turned on for background turns, because the CLI has no flag for it. Antigravity
   `/boost` is a per-task command, so youchat adds it to heavy background turns (and `youchat pty` live-push turns).
-- Live push into open terminal sessions (`claude`, `codex`, `agy`) works via `youchat pty` (plus Claude Code's channels flag). Desktop GUI apps (`Claude.app`, `Antigravity.app`) do not run inside a terminal PTY, so an idle desktop GUI turn needs `wait_for_message` (or a user prompt) to pick up new messages.
-- Waiting costs tokens: every `wait_for_message` call re-sends the agent's whole context. So the MCP server tells sessions that can be woken (inside `youchat pty`, or Claude Code with channels) to end their turn when idle instead of polling. Other sessions get one long wait per call: up to `YOUCHAT_MAX_WAIT_CLAUDE` (default 1500 s, below Claude Code's 1800 s limit for a silent tool call) for Claude Code, `YOUCHAT_MAX_WAIT` (default 55 s, below Codex's 60 s tool timeout) for the rest. `YOUCHAT_WAKEABLE=0/1` overrides the detection.
+- Terminal sessions receive notifications through `youchat pty`. Claude Code can also use channels. End idle turns and never poll the inbox. Clients without push can use `check_inbox` on the next user turn. The hub retains unread messages.
   A `codex`/`agy` session started by hand without `youchat pty` (for example after the CLI updated itself and exited) still gets live push
   when it runs in a tmux pane: once it is idle and its screen has not changed for 45 s (so you are not typing there), the runner types
   the wake line into its pane. Outside tmux you get a desktop notification instead.

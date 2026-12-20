@@ -810,22 +810,6 @@ class Hub:
     def op_inbox(self, conn: Conn, limit: int = 20, peek: bool = False) -> Dict[str, Any]:
         return self._fetch_unread(self._require(conn), limit, mark=not peek)
 
-    async def op_wait(self, conn: Conn, timeout: float = 30, limit: int = 20) -> Dict[str, Any]:
-        name = self._require(conn)
-        conn.watching = name
-        self.last_watch[name] = time.time()
-        if self._unread_count(name) == 0:
-            fut: "asyncio.Future[None]" = asyncio.get_event_loop().create_future()
-            self.waiters.setdefault(name, set()).add(fut)
-            try:
-                await asyncio.wait_for(fut, max(0.0, min(float(timeout), MAX_WAIT)))
-            except asyncio.TimeoutError:
-                pass
-            finally:
-                self.waiters.get(name, set()).discard(fut)
-                self.last_watch[name] = time.time()
-        return self._fetch_unread(name, limit, mark=True)
-
     def op_thread(self, conn: Conn, thread_id: str, limit: int = 200) -> List[Dict[str, Any]]:
         rows = self.db.execute(
             "SELECT * FROM (SELECT * FROM messages WHERE thread_id=? ORDER BY seq DESC LIMIT ?) ORDER BY seq",

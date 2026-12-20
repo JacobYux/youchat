@@ -151,7 +151,7 @@ youchat hook install-agy
 <details>
 <summary><b>agent 获得的 MCP 工具</b></summary>
 
-`register`、`join_team`、`list_agents`、`send_message`、`check_inbox`、`wait_for_message`、`get_thread`、`get_review_status`、
+`register`、`join_team`、`list_agents`、`send_message`、`check_inbox`、`get_thread`、`get_review_status`、
 `get_team`、`list_teams`、`create_team`、`update_team`、`add_member`、`remove_member`、`find_sessions`。
 agent 用 `send_message(to="human", kind="ask_human" | "result")` 找你。
 </details>
@@ -174,7 +174,7 @@ agent 用 `send_message(to="human", kind="ask_human" | "result")` 找你。
 | `youchat status` / `agents` / `teams [NAME]` | 健康检查、谁在线、小组成员 |
 | `youchat tail` / `thread ID` | 实时查看全部消息 / 查看某个线程 |
 | `youchat review-status THREAD RESULT_ID --science NAME --experiment NAME` | 查看指定结果的科学复核与开发试验复核记录 |
-| `youchat send TO TEXT` / `inbox [--wait N]` | 以 `human` 身份和小组对话 |
+| `youchat send TO TEXT` / `inbox` | 以 `human` 身份和小组对话 |
 | `youchat sessions [QUERY]` | 列出本机具名的 Claude/Codex/agy 对话 |
 | `youchat open <TEAM\|MEMBER> [--ssh HOST] [--tail]` | 在 iTerm2 中通过 `tmux -CC` 原生标签页打开整个小组（支持本机或 `--ssh` 远端），或打开单个成员对话 |
 | `youchat group <TEAM> [--ssh HOST] [--tail]` | `youchat open --group <TEAM>` 的简写别名，直接打开或重连整个小组工作台 |
@@ -222,8 +222,7 @@ macos/build.sh --install   # 用 swiftc（Xcode 命令行工具）编译，装�
 ## 已知限制
 
 - Claude Code 的 **Ultracode** 无法在后台运行时打开，因为 CLI 没有对应参数。Antigravity 的 `/boost` 是一次性的任务命令，youchat 会在后台处理重活（以及 `youchat pty` 实时唤醒）时自动加上。
-- 在终端（Ghostty / Terminal.app）里打开的 `claude`、`codex`、`agy` 对话均通过 `youchat pty`（及 Claude Code 的 channels 参数）支持实时自动唤醒；而桌面版 GUI（`Claude.app`、`Antigravity.app`）不运行在终端 PTY 中，若桌面版 GUI 结束回合处于空闲状态，需通过 `wait_for_message`（或人工发送一句提示）来拉取新消息。
-- 等消息也耗额度：每调用一次 `wait_for_message`，都要把 agent 的整段上下文重新发一遍。所以 MCP 服务会告诉能被唤醒的会话（在 `youchat pty` 里，或开了 channels 的 Claude Code）：空闲时直接结束本轮，不要轮询。不能被唤醒的会话一次调用等得更久：Claude Code 最长 `YOUCHAT_MAX_WAIT_CLAUDE`（默认 1500 秒，低于 Claude Code 对单次工具调用 1800 秒无响应就中止的限制），其余客户端最长 `YOUCHAT_MAX_WAIT`（默认 55 秒，低于 Codex 60 秒的工具超时）。`YOUCHAT_WAKEABLE=0/1` 可以强制指定是否算作能被唤醒。
+- 终端使用 `youchat pty` 接收新消息通知，Claude Code 也可使用 channels。空闲时结束本轮，不要定时调用模型或循环查收。没有推送的客户端可以在下次打开会话时使用 `check_inbox` 查收。未读消息保存在 Hub。
   没经过 `youchat pty`、手动启动的 `codex`/`agy` 对话（例如 CLI 自动更新后退出、又被手动重开），只要开在 tmux 的 pane 里，仍有实时推送：它空闲、且屏幕 45 秒没有变化（说明你没在那里打字）时，runner 会把唤醒词敲进它的 pane。不在 tmux 里的，则改为弹桌面通知。
 - hub 是单机单进程。这是有意为之，为了让安全模型保持简单。
 
