@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import stat
 from typing import List, Set
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -16,7 +17,60 @@ LSOF_SESSION_RE = re.compile(
 )
 
 
-def lsof_session_ids(pids: List[int]) -> List[str]:
+def _rollout_parent(path: str, sid: str) -> str:
+    """Return the verified parent, or an empty string for a top-level session."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a rollout file")
+        meta = json.loads(f.readline(1024 * 1024))
+    payload = meta["payload"]
+    if meta["type"] != "session_meta" or payload["id"] != sid:
+        raise ValueError("rollout identity mismatch")
+    source = payload["source"]
+    if isinstance(source, str) and source and source != "subagent":
+        return ""
+    parent = source["subagent"]["thread_spawn"]["parent_thread_id"]
+    if not UUID_RE.fullmatch(parent):
+        raise ValueError("invalid parent")
+    return parent
+
+
+def _codex_roots(txt: str, ids: List[str]) -> List[str]:
+    """Reduce a single PID's rollouts only when every chain ends at one open root."""
+    parents = {}
+    base = os.path.realpath(os.path.join(os.environ.get("CODEX_HOME") or
+                                         os.path.expanduser("~/.codex"), "sessions"))
+    try:
+        for line in txt.splitlines():
+            match = LSOF_SESSION_RE.search(line)
+            if not match:
+                continue
+            sid = match.group(1)
+            path = line[1:]
+            if (not line.startswith("n/") or not line.endswith(".jsonl") or
+                    match.end() != len(line) or sid in parents or
+                    not os.path.realpath(path).startswith(base + os.sep)):
+                return ids
+            parents[sid] = _rollout_parent(path, sid)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return ids
+    roots = [sid for sid in ids if parents.get(sid) == ""]
+    if len(roots) != 1:
+        return ids
+    verified = set(roots)
+    for sid in ids:
+        chain = set()
+        while sid not in verified:
+            if sid in chain or sid not in parents:
+                return ids
+            chain.add(sid)
+            sid = parents[sid]
+        verified.update(chain)
+    return roots
+
+
+def lsof_session_ids(pids: List[int], *, codex_identity: bool = False) -> List[str]:
     """Find session UUIDs held open by specific `agy` / `codex` PIDs (e.g. presence/*.lock or rollout-*.jsonl)."""
     pids = [p for p in pids if p > 1]
     if not pids:
@@ -34,6 +88,9 @@ def lsof_session_ids(pids: List[int]) -> List[str]:
         for u in LSOF_SESSION_RE.findall(txt):
             if u not in out:
                 out.append(u)
+    # Occupancy checks must keep every ID, including active subagents.
+    if codex_identity and len(pids) == 1 and len(out) > 1:
+        return _codex_roots(txt, out)
     return out
 
 

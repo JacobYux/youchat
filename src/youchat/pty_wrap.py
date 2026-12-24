@@ -227,7 +227,7 @@ def _resolve_identity(hub: HubClient, pid: int, cli_kind: str, args: List[str]) 
     else:
         argument_ids = SESSION_ARG_RE.findall(" ".join(args))
     registry_id = claude_running().get(pid, "") if cli_kind == "claude" else ""
-    sids = process_session_ids(pid, argument_ids, registry_id)
+    sids = process_session_ids(pid, argument_ids, registry_id, codex=cli_kind == "codex")
     if len(sids) > 1:
         return "", "", False
     sid = next(iter(sids), "")

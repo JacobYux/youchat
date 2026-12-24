@@ -592,7 +592,7 @@ class Runner:
             argument_ids = codex_process_resume_ids(tui) if want == "codex" else SESSION_ARG_RE.findall(args_of[tui])
             if sid not in argument_ids and title.split(" | ")[0].strip() != job["agent"]:
                 continue
-            if process_session_ids(tui, argument_ids) == {sid}:
+            if process_session_ids(tui, argument_ids, codex=want == "codex") == {sid}:
                 return pane, sess, in_mode == "1"
         return None
 

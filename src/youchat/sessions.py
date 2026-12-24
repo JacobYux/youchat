@@ -265,10 +265,10 @@ def codex_recent_thread_ids(since_ts: float = 0.0, limit: int = 5) -> List[str]:
     return out
 
 
-def process_session_ids(pid: int, argument_ids: List[str], registry_id: str = "") -> Set[str]:
+def process_session_ids(pid: int, argument_ids: List[str], registry_id: str = "", *, codex: bool = False) -> Set[str]:
     """Evidence about this CLI process only. Conflicting IDs do not identify a destination."""
     ids = set(argument_ids)
-    ids.update(lsof_session_ids([pid]))
+    ids.update(lsof_session_ids([pid], codex_identity=codex))
     if registry_id:
         ids.add(registry_id)
     return ids
@@ -357,7 +357,7 @@ def identify_self() -> List[str]:
             return []
         if kind in ("claude", "codex", "agy") or pid in claude:
             arg_ids = codex_process_resume_ids(pid) if kind == "codex" else SESSION_ARG_RE.findall(args)
-            ids = process_session_ids(pid, arg_ids, claude.get(pid, ""))
+            ids = process_session_ids(pid, arg_ids, claude.get(pid, ""), codex=kind == "codex")
             if not ids and kind == "claude" and UUID_RE.fullmatch(env_sid):
                 return [env_sid]
             return list(ids) if len(ids) == 1 else []

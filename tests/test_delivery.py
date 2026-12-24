@@ -62,7 +62,7 @@ class CodexTerminalIdentity(unittest.TestCase):
     def test_picker_uses_current_process_and_drops_previous_binding(self):
         self.files.return_value = [self.sid]
         self.assertEqual(self.identity("resume"), ("worker", self.sid))
-        self.files.assert_called_with([200])
+        self.files.assert_called_with([200], codex_identity=True)
         self.files.return_value = [self.other_sid]
         self.assertEqual(self.identity("resume"), ("", self.other_sid))
 
