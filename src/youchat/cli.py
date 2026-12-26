@@ -647,15 +647,29 @@ def cmd_open(a: argparse.Namespace) -> None:
                 routes = json.load(f)
         except FileNotFoundError:
             routes = {}
-        session = routes.get(ssh_host, {}).get(team_opt or raw)
-        if session is not None:
+        route = routes.get(ssh_host, {}).get(team_opt or raw)
+        if route is not None:
+            session = route
+            tmux = "tmux"
+            if isinstance(route, dict):
+                session = route.get("session")
+                binary = route.get("tmux_path", "")
+                socket = route.get("socket", "")
+                if (not isinstance(binary, str) or not isinstance(socket, str) or
+                        not re.fullmatch(r"/(?:[A-Za-z0-9_.-]+/)+tmux", binary) or
+                        ".." in binary.split("/") or
+                        not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", socket)):
+                    raise SystemExit("invalid attach-only tmux path or socket")
+                tmux = binary + " -L " + socket
+            if not isinstance(session, str):
+                raise SystemExit("invalid attach-only session")
             if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", x) for x in (ssh_host, session)):
                 raise SystemExit("invalid attach-only route")
             if a.tail:
                 raise SystemExit("--tail is unavailable for attach-only groups")
             term = _resolve_terminal(a.terminal, group=True)
             cc = a.cc if a.cc is not None else term == "iterm"
-            attach = "tmux " + ("-CC " if cc else "") + "attach-session -t " + session
+            attach = tmux + " " + ("-CC " if cc else "") + "attach-session -t " + session
             cmd = "ssh -t " + ssh_host + " " + shlex.quote(attach)
             if a.print or sys.platform != "darwin":
                 print(cmd)

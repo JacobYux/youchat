@@ -338,6 +338,20 @@ class E2E(unittest.TestCase):
             self.assertEqual(r.stdout.decode().strip(), "ssh -t testhost '%s attach-session -t yc-PAIR'" % prefix)
         self.assertNotEqual(self._cli("open", "BAD", "--ssh", "testhost", "--print").returncode, 0)
 
+    def test_private_tmux_route(self):
+        path = os.path.join(self.home, "attach-only.json")
+        self.addCleanup(os.unlink, path)
+        for binary, sock, ok in [("/home/user/bin/tmux", "group-1", True),
+                                 ("/home/user/bin/tmux", "bad;echo", False),
+                                 ("/tmp/../bin/tmux", "test", False)]:
+            with open(path, "w") as f:
+                json.dump({"nx": {"G": dict(session="yc-G", tmux_path=binary, socket=sock)}}, f)
+            r = self._cli("open", "G", "--ssh", "nx", "--cc", "--print")
+            self.assertEqual(r.returncode == 0, ok)
+            if ok:
+                self.assertEqual(r.stdout.decode().strip(),
+                                 "ssh -t nx '/home/user/bin/tmux -L group-1 -CC attach-session -t yc-G'")
+
     def test_open_group_cli_and_ssh(self):
         lead = self.agent("G-LEAD")
         lead.close()
