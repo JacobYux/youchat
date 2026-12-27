@@ -161,6 +161,7 @@ agent 用 `send_message(to="human", kind="ask_human" | "result")` 找你。
 
 - 每个成员同一时间只有一个后台唤醒（租约机制）；两次唤醒间隔至少 20 秒；开着的对话永远不会被并行驱动。
 - 每组唤醒预算（默认每小时 30 次，可用 `YOUCHAT_WAKE_BUDGET` 调整），用完后自动暂停小组并通知你。
+- 循环保护：两个会话在同一帖子里 15 分钟内互发超过 6 条短消息、内容又几乎重复时，后续的不再唤醒对方，并通知你一次。消息仍留在收件箱，任务、提问、审核和有新内容的消息照常送达。
 - 连续 3 次唤醒都没读消息 → 暂停该成员（用 `youchat wake-reset NAME` 恢复）。
 - `youchat pause TEAM` / `youchat resume TEAM` 作为急停开关。
 - 后台运行使用每个成员各自的 `permission_mode`；默认是 CLI 的常规权限，额外只放行 youchat 自己的工具。

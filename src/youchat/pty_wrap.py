@@ -205,7 +205,8 @@ def _session_mtime(cli_kind: str, sid: str) -> float:
 def wake_line(agent: str, count: int, senders: str = "", boost: bool = False) -> str:
     """The wake prompt typed into an open session. One line: a newline would submit it early."""
     return ("%s[youchat] 你（%s）有 %d 条新消息%s。"
-            "请先调用 check_inbox 读取全部未读消息，然后按你的职责和小组章程处理，回复时沿用原 thread_id。"
+            "请先调用 check_inbox 读取全部未读消息，然后按你的职责和小组章程处理。"
+            "需要回复时沿用原 thread_id；只是确认、收到或没有新信息的消息不要回复，直接结束本轮。"
             % ("/boost " if boost else "", agent, count, "（来自 %s）" % senders if senders else ""))
 
 

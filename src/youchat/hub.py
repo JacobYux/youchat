@@ -8,6 +8,7 @@ is the user's own sshd process, so the UID check still passes.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import os
 import re
@@ -43,7 +44,7 @@ CREATE TABLE IF NOT EXISTS messages (
     sender     TEXT NOT NULL,
     recipient  TEXT NOT NULL,      -- as addressed: an agent name, a comma list, or '*'
     body       TEXT NOT NULL,
-    hop        INTEGER NOT NULL,   -- position in thread; used later for loop protection
+    hop        INTEGER NOT NULL,   -- position in thread
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id, seq);
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     message_id TEXT NOT NULL,
     recipient  TEXT NOT NULL,
     read_at    REAL,
+    held       INTEGER NOT NULL DEFAULT 0,  -- 1 = in the inbox, but never triggers a turn (loop guard)
     PRIMARY KEY (message_id, recipient)
 );
 CREATE INDEX IF NOT EXISTS deliveries_unread ON deliveries(recipient, read_at);
@@ -108,12 +110,25 @@ BUSY_BACKOFF_FIRST = 60.0
 BUSY_BACKOFF_MAX = float(os.environ.get("YOUCHAT_BUSY_BACKOFF_MAX", "900"))
 HUMAN = "human"
 HEAVY_KINDS = {"task", "handoff", "review_request", "review"}  # wakes that deserve boost / ultra modes
+# Loop guard: two agents acknowledging each other's acknowledgements would otherwise wake each other forever.
+# Once a pair has exchanged LOOP_RUN short messages in one thread within LOOP_WINDOW, a further short message that
+# nearly repeats what its sender just said is stored without waking the recipient. Kinds that ask for something
+# (task, question, review...) always get through.
+LOOP_RUN = 6
+LOOP_WINDOW = 900.0
+LOOP_MAX_CHARS = 200
+LOOP_SIMILARITY = 0.6
+LOOP_KINDS = {"chat", "result", "handoff"}
+MSG_ID_RE = re.compile(r"\bm-[0-9a-f]{10}\b")
 
 
 def _migrate(db: sqlite3.Connection) -> None:
     cols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
     if "kind" not in cols:
         db.execute("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'")
+    cols = {r[1] for r in db.execute("PRAGMA table_info(deliveries)")}
+    if "held" not in cols:
+        db.execute("ALTER TABLE deliveries ADD COLUMN held INTEGER NOT NULL DEFAULT 0")
 
 
 def log(*a: Any) -> None:
@@ -227,7 +242,7 @@ class Hub:
         except Exception as e:  # noqa: BLE001 - report every failure to the client
             resp = {"id": rid, "ok": False, "error": str(e)}
         if conn.name:
-            resp["unread"] = self._unread_count(conn.name)
+            resp["unread"] = self._unread_count(conn.name, held=False)  # clients prompt the agent with this
         try:
             conn.writer.write((json.dumps(resp) + "\n").encode())
             await conn.writer.drain()
@@ -252,9 +267,11 @@ class Hub:
             raise ValueError("not registered: call hello first")
         return conn.name
 
-    def _unread_count(self, name: str) -> int:
+    def _unread_count(self, name: str, held: bool = True) -> int:
+        """Unread messages of `name`; held=False leaves out those the loop guard keeps from waking it."""
         row = self.db.execute(
-            "SELECT COUNT(*) FROM deliveries WHERE recipient=? AND read_at IS NULL", (name,)).fetchone()
+            "SELECT COUNT(*) FROM deliveries WHERE recipient=? AND read_at IS NULL AND (? OR held=0)",
+            (name, int(held))).fetchone()
         return int(row[0])
 
     def _agent_names(self) -> List[str]:
@@ -396,6 +413,28 @@ class Hub:
         targets = [t for t in targets if t]
         return self._post(sender, targets, body, thread_id, kind)
 
+    def _is_ack_loop(self, sender: str, recipient: str, body: str, thread_id: str, kind: str, now: float) -> bool:
+        def light(k: str, text: str) -> bool:
+            return k in LOOP_KINDS and len(text) <= LOOP_MAX_CHARS
+
+        if not light(kind, body):
+            return False
+        if self.db.execute("SELECT 1 FROM agents WHERE name=? AND kind='human'", (sender,)).fetchone():
+            return False  # the user may repeat a short nudge as often as they like
+        prev = self.db.execute(
+            "SELECT m.sender, m.body, m.kind, m.created_at FROM messages m "
+            "JOIN deliveries d ON d.message_id=m.id AND d.recipient=m.recipient WHERE m.thread_id=? AND d.held=0 "
+            "AND ((m.sender=? AND m.recipient=?) OR (m.sender=? AND m.recipient=?)) ORDER BY m.seq DESC LIMIT ?",
+            (thread_id, sender, recipient, recipient, sender, LOOP_RUN)).fetchall()
+        if (len(prev) < LOOP_RUN or now - prev[-1]["created_at"] > LOOP_WINDOW
+                or not all(light(m["kind"], m["body"]) for m in prev)):
+            return False
+        own = [MSG_ID_RE.sub("", m["body"]) for m in prev if m["sender"] == sender]
+        if len(own) * 2 != LOOP_RUN:  # not a back-and-forth
+            return False
+        text = MSG_ID_RE.sub("", body)
+        return any(difflib.SequenceMatcher(None, text, o, autojunk=False).ratio() >= LOOP_SIMILARITY for o in own)
+
     def _post(self, sender: str, targets: List[str], body: str, thread_id: Optional[str],
               kind: str) -> Dict[str, Any]:
         recipients = self._resolve_recipients(sender, targets)
@@ -407,17 +446,31 @@ class Hub:
             thread_id = "t-" + uuid.uuid4().hex[:8]
         msg_id = "m-" + uuid.uuid4().hex[:10]
         now = time.time()
+        held = first_held = False
+        if len(recipients) == 1 and targets == recipients and recipients[0] != HUMAN:
+            held = self._is_ack_loop(sender, recipients[0], body, thread_id, kind, now)
+            first_held = held and not self.db.execute(
+                "SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.thread_id=? AND d.held=1 "
+                "AND m.created_at>? AND m.sender IN (?,?) AND d.recipient IN (?,?) LIMIT 1",
+                (thread_id, now - LOOP_WINDOW, sender, recipients[0], sender, recipients[0])).fetchone()
         self.db.execute("BEGIN")
         self.db.execute(
             "INSERT INTO messages(id, thread_id, sender, recipient, body, hop, created_at, kind) VALUES(?,?,?,?,?,?,?,?)",
             (msg_id, thread_id, sender, ",".join(targets), body, hop, now, kind))
-        self.db.executemany("INSERT INTO deliveries(message_id, recipient) VALUES(?,?)",
-                            [(msg_id, r) for r in recipients])
+        self.db.executemany("INSERT INTO deliveries(message_id, recipient, held) VALUES(?,?,?)",
+                            [(msg_id, r, int(held)) for r in recipients])
         self.db.execute("COMMIT")
-        for r in recipients:
-            self._notify(r)
-        log("msg %s [%s] %s -> %s (thread %s)" % (msg_id, kind, sender, ",".join(recipients), thread_id))
-        return {"id": msg_id, "thread_id": thread_id, "recipients": recipients, "kind": kind,
+        if not held:
+            for r in recipients:
+                self._notify(r)
+        log("msg %s [%s] %s -> %s (thread %s)%s" % (msg_id, kind, sender, ",".join(recipients), thread_id,
+                                                    " held: acknowledgement loop" if held else ""))
+        if first_held:
+            self._system_notice(
+                "%s and %s kept sending each other near-identical short messages in thread %s, so youchat stopped "
+                "waking %s for them. Nothing is lost: the messages stay in its inbox, and a task, a question or a "
+                "message with new content still wakes it." % (sender, recipients[0], thread_id, recipients[0]))
+        return {"id": msg_id, "thread_id": thread_id, "recipients": recipients, "kind": kind, "held": held,
                 "offline": [r for r in recipients if r not in self.online]}
 
     def _system_notice(self, body: str) -> None:
@@ -595,7 +648,7 @@ class Hub:
     def _oldest_unread_age(self, agent: str, now: float) -> float:
         row = self.db.execute(
             "SELECT MIN(m.created_at) FROM deliveries d JOIN messages m ON m.id = d.message_id "
-            "WHERE d.recipient=? AND d.read_at IS NULL", (agent,)
+            "WHERE d.recipient=? AND d.held=0 AND d.read_at IS NULL", (agent,)
         ).fetchone()
         return (now - float(row[0])) if (row and row[0] is not None) else 0.0
 
@@ -622,17 +675,17 @@ class Hub:
                 continue
             due = self.last_wake.get(a, 0) + WAKE_COOLDOWN
             if due > now:
-                if self._unread_count(a):
+                if self._unread_count(a, held=False):
                     self.next_due = min(self.next_due, due)
                 continue
             if self.noprogress.get(a, 0) >= NOPROGRESS_LIMIT:
                 continue
-            unread = self._unread_count(a)
+            unread = self._unread_count(a, held=False)
             if unread == 0:
                 self.busy_streak.pop(a, None)  # caught up: the next message starts a fresh back-off
                 continue
             if not self.db.execute(
-                "SELECT 1 FROM deliveries d WHERE d.recipient=? AND d.read_at IS NULL "
+                "SELECT 1 FROM deliveries d WHERE d.recipient=? AND d.held=0 AND d.read_at IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM pty_notices p WHERE p.recipient=d.recipient "
                 "AND p.message_id=d.message_id) LIMIT 1", (a,)).fetchone():
                 continue
@@ -655,7 +708,7 @@ class Hub:
             m["unread"] = unread
             kinds = {r[0] for r in self.db.execute(
                 "SELECT m.kind FROM deliveries d JOIN messages m ON m.id = d.message_id "
-                "WHERE d.recipient=? AND d.read_at IS NULL", (a,))}
+                "WHERE d.recipient=? AND d.held=0 AND d.read_at IS NULL", (a,))}
             m["heavy"] = bool(kinds & HEAVY_KINDS)  # real work arrived (vs. acks / chit-chat)
             out.append(m)
         return out
@@ -673,6 +726,7 @@ class Hub:
             "- 需要别人接手或汇报：send_message 发给对应组员（kind 选 task / handoff / result / review_request / "
             "review / question），回复时沿用原 thread_id；",
             "- 需要用户拍板的事：send_message(to=\"human\", kind=\"ask_human\")，然后结束本轮；",
+            "- 只是确认、收到或没有新信息的消息：不要回复，直接结束本轮；",
             "- 处理完当前消息就结束本轮，不要空等——之后有新消息时你会被自动唤醒。",
         ]
         return "\n".join(lines)
@@ -731,7 +785,7 @@ class Hub:
             log("wake %s: %s now bound to session %s" % (wake_id, agent, session_id))
         if note != "busy":  # 'busy' = the session is open elsewhere; not the agent's fault
             before = lease["unread"] if lease else 0
-            after = self._unread_count(agent)
+            after = self._unread_count(agent, held=False)
             if after >= before > 0:
                 self.noprogress[agent] = self.noprogress.get(agent, 0) + 1
                 if self.noprogress[agent] == NOPROGRESS_LIMIT:
@@ -785,7 +839,7 @@ class Hub:
             for mid in ids:
                 msg = self.db.execute(
                     "SELECT m.id,m.seq,m.sender,m.kind FROM messages m JOIN deliveries d ON m.id=d.message_id "
-                    "WHERE m.id=? AND d.recipient=? AND d.read_at IS NULL", (mid, agent)).fetchone()
+                    "WHERE m.id=? AND d.recipient=? AND d.held=0 AND d.read_at IS NULL", (mid, agent)).fetchone()
                 if msg and self.db.execute("INSERT OR IGNORE INTO pty_notices VALUES(?,?)",
                                            (agent, mid)).rowcount:
                     claimed.append(dict(msg))
@@ -826,7 +880,7 @@ class Hub:
                     conn.stale_seq = None
             rows = self.db.execute(
                 "SELECT m.* FROM deliveries d JOIN messages m ON m.id = d.message_id "
-                "WHERE d.recipient=? AND d.read_at IS NULL AND m.seq>? "
+                "WHERE d.recipient=? AND d.held=0 AND d.read_at IS NULL AND m.seq>? "
                 "AND (?=0 OR NOT EXISTS (SELECT 1 FROM pty_notices p WHERE p.recipient=d.recipient "
                 "AND p.message_id=d.message_id)) ORDER BY m.seq LIMIT 50",
                 (agent, seq, int(pty))).fetchall()

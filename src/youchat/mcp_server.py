@@ -32,7 +32,9 @@ Messaging: address teammates by exact name (or 'team:<NAME>' for everyone); set 
 thread_id. Messages must be self-contained: recipients cannot see your context, and agents on other \
 hosts cannot read your files. Never guess a teammate's answer. If you need a reply and have no other work, end your turn. \
 Do not poll for messages, loop on check_inbox, or schedule periodic checks. Read the inbox when \
-notified or when the user asks. Undelivered replies remain queued for the next session.
+notified or when the user asks. Undelivered replies remain queued for the next session. \
+Never acknowledge an acknowledgement: if a message only confirms, thanks or repeats a known status, do not reply; \
+end your turn. Reply only with new information, a decision, a question or a result someone is waiting for.
 
 Forming a team (when the user asks you to coordinate): discuss goal and roles with the user, propose \
 team name, charter and member list (name, role, cli, host, session to resume or new, model, effort, \
@@ -209,7 +211,8 @@ def fmt_inbox(res: Dict[str, Any], empty: str) -> str:
     parts = [fmt_msg(m) for m in msgs]
     if res.get("remaining"):
         parts.append("(%d more unread; call check_inbox again)" % res["remaining"])
-    parts.append("Reply with send_message(to=<sender>, thread_id=<thread>, kind=..., body=...).")
+    parts.append("If a message needs an answer, use send_message(to=<sender>, thread_id=<thread>, kind=..., body=...). "
+                 "Do not reply to one that only acknowledges or repeats a known status; end your turn.")
     return "\n\n".join(parts)
 
 
@@ -316,8 +319,9 @@ class McpServer:
                 body = m["body"] if len(m["body"]) <= 8000 else m["body"][:8000] + "\n…(truncated; see check_inbox)"
                 self.send({"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": {
                     "content": "[%s] from %s (thread %s, message %s):\n%s\n\n— youchat: call check_inbox to mark it "
-                               "read, then act on it according to your role; reply with send_message using the same "
-                               "thread_id." % (m.get("kind") or "chat", m["sender"], m["thread_id"], m["id"], body),
+                               "read, then act on it according to your role; if it needs an answer, reply with "
+                               "send_message using the same thread_id. Do not reply to a mere acknowledgement."
+                               % (m.get("kind") or "chat", m["sender"], m["thread_id"], m["id"], body),
                     "meta": {"sender": m["sender"], "kind": m.get("kind") or "chat", "thread_id": m["thread_id"],
                              "message_id": m["id"]},
                 }})
@@ -452,6 +456,9 @@ class McpServer:
                                                    res["thread_id"])
         if res["offline"]:
             txt += " Currently offline (queued): %s." % ", ".join(res["offline"])
+        if res.get("held"):
+            txt += (" The recipient was NOT woken: you two are exchanging near-identical short messages. The message is "
+                    "in its inbox. Do not resend it; only if you need something done, send that as a task or question.")
         return txt + " If there is no other work, end your turn. Do not poll for replies."
 
     def _with_team_reminder(self, text: str) -> str:
@@ -582,8 +589,8 @@ class McpServer:
                 caps["experimental"] = {"claude/channel": {}}
                 instructions += ("\n\nLive delivery: new youchat messages may arrive as <channel source=\"youchat\" "
                                  "sender=... kind=... thread_id=...> events. Treat each as a message from that "
-                                 "teammate: call check_inbox (marks it read), act per your role, reply with "
-                                 "send_message using the same thread_id.")
+                                 "teammate: call check_inbox (marks it read), act per your role, and if it needs an "
+                                 "answer reply with send_message using the same thread_id.")
             result: Dict[str, Any] = {
                 "protocolVersion": params.get("protocolVersion") or DEFAULT_PROTOCOL,
                 "capabilities": caps,
