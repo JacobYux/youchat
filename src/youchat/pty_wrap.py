@@ -14,6 +14,7 @@ import glob
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -111,8 +112,19 @@ def _tail_lines(path: str, n: int = 20) -> List[str]:
         return f.read().decode("utf-8", errors="replace").splitlines()[-n:]
 
 
-def is_session_idle(cli_kind: str, sid: str) -> bool:
-    """True when the agent's on-disk session log shows no turn is currently in flight."""
+# Terminal output that changes nothing readable: OSC / DCS strings, CSI and other escapes, control characters, blanks.
+_INVISIBLE_RE = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P_^X][^\x1b]*\x1b\\|\x1b\[[0-?]*[ -/]*[@-~]"
+                           rb"|\x1b[ -/]*[0-~]|[\x00-\x20\x7f]")
+AGY_STOPPED_AFTER = 15.0  # s without any visible change before a turn that ended in an error counts as over
+
+
+def has_visible_text(out: bytes) -> bool:
+    return bool(_INVISIBLE_RE.sub(b"", out))
+
+
+def is_session_idle(cli_kind: str, sid: str, still: float = 0.0) -> bool:
+    """True when the agent's on-disk session log shows no turn is currently in flight.
+    still: seconds since the terminal last showed a visible change, if the caller knows."""
     if not sid:
         return True
     now = time.time()
@@ -126,7 +138,14 @@ def is_session_idle(cli_kind: str, sid: str) -> bool:
                 return False
         except OSError:
             return True
-        return _agy_transcript_incomplete(sid) == "OK"
+        end = _agy_transcript_incomplete(sid) or ""
+        if end == "OK":
+            return True
+        # An interrupted turn (Esc, a closed window, a dead connection) leaves an error as its last step, but so does
+        # one that agy is about to retry. Only the retrying one keeps its spinner moving. A turn that ends in pending
+        # tool calls stays busy: its still screen may be a permission question that Enter would answer.
+        failed = "ERROR_MESSAGE" in end or end.endswith(("(ERROR)", "(CANCELED)", "(CANCELLED)"))
+        return failed and still >= AGY_STOPPED_AFTER and now - os.path.getmtime(path) >= AGY_STOPPED_AFTER
     if cli_kind == "codex":
         path = _codex_rollout_path(sid)
         if not path:
@@ -294,7 +313,8 @@ def _watcher_loop(master_fd: int, proc: subprocess.Popen, cli_kind: str,
         user_idle = (now - state["last_key"] >= 3.0) and not state["line_dirty"]
         out_idle = (now - state["last_out"] >= 1.2)
         cooldown_ok = (now - last_inject >= 25.0)
-        if not (tui_ready and user_idle and out_idle and cooldown_ok and is_session_idle(cli_kind, sid)):
+        if not (tui_ready and user_idle and out_idle and cooldown_ok
+                and is_session_idle(cli_kind, sid, still=now - state.get("last_visible", now))):
             time.sleep(0.8)
             continue
 
@@ -428,6 +448,7 @@ def run_pty(argv: List[str]) -> int:
         "started_at": time.time(),
         "last_key": 0.0,
         "last_out": time.time(),
+        "last_visible": time.time(),
         "line_dirty": False,
         "tui_ready": False,
         "stop": False,
@@ -474,6 +495,8 @@ def run_pty(argv: List[str]) -> int:
                                and b"Working" not in out and b"Generating" not in out)
                 if not is_tip_only:
                     state["last_out"] = time.time()
+                    if has_visible_text(out):
+                        state["last_visible"] = time.time()
                 try:
                     os.write(stdout_fd, out)
                 except OSError:

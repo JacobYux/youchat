@@ -618,7 +618,7 @@ class Runner:
         if self.pane_seen.get(pane, ("",))[0] != digest:
             self.pane_seen[pane] = (digest, now)
         changed = now - self.pane_seen[pane][1] < TMUX_QUIET
-        if in_mode or changed or not is_session_idle(cli, sid):
+        if in_mode or changed or not is_session_idle(cli, sid, still=now - self.pane_seen[pane][1]):
             log("wake %s: %s is open in tmux pane %s but busy (%s); retrying later" % (
                 job["wake_id"], agent, pane, "scrolling" if in_mode else "screen changed recently" if changed
                 else "working"))
