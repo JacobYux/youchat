@@ -158,6 +158,16 @@ def cmd_pause(a: argparse.Namespace) -> None:
     print("team %s: %s" % (a.team, status))
 
 
+def cmd_freeze(a: argparse.Namespace) -> None:
+    c = _client(None)
+    if a.cmd == "freeze":
+        r = c.call("freeze", {"reason": " ".join(a.reason) or "用户要求全体静默。"})
+        print("already silenced: %s" % r["reason"] if r["already"] else
+              "all agents silenced (%s): messages are stored, nobody is woken" % (", ".join(r["teams"]) or "no active team"))
+    else:
+        print("silence lifted; stored messages are being delivered" if c.call("unfreeze")["was_frozen"] else "not silenced")
+
+
 def _hook_state(update: Optional[dict] = None) -> dict:
     path = os.path.join(home_dir(), "hook-state.json")
     try:
@@ -884,6 +894,13 @@ def cmd_status(a: argparse.Namespace) -> None:
     try:
         HubClient().call("ping")
         print("hub: reachable")
+        try:
+            r = HubClient().call("freeze_status")
+        except HubError:  # an older hub
+            r = {}
+        if r.get("frozen"):
+            print("ALL AGENTS SILENCED since %s: %s (lift with `youchat unfreeze`)" % (
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["since"])), r["reason"]))
     except HubError as e:
         print("hub: NOT reachable (%s)" % e)
         sys.exit(1)
@@ -992,6 +1009,11 @@ def main(argv: Optional[List[str]] = None) -> None:
         s = sub.add_parser(name, help=hlp)
         s.add_argument("team")
         s.set_defaults(fn=cmd_pause)
+
+    s = sub.add_parser("freeze", help="silence every agent: store messages, wake nobody, until `unfreeze`")
+    s.add_argument("reason", nargs="*")
+    s.set_defaults(fn=cmd_freeze)
+    sub.add_parser("unfreeze", help="lift the silence and deliver stored messages").set_defaults(fn=cmd_freeze)
 
     s = sub.add_parser("service", help="macOS: install/uninstall launchd agents (hub / tunnel / runner)")
     s.add_argument("action", choices=["install", "uninstall"])

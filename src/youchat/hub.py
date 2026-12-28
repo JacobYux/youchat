@@ -93,6 +93,10 @@ CREATE TABLE IF NOT EXISTS wakes (
     note        TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS wakes_team ON wakes(team, started_at);
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 MESSAGE_KINDS = ("chat", "task", "handoff", "question", "result", "review_request", "review", "ask_human")
@@ -178,6 +182,10 @@ class Hub:
         self.db.execute("UPDATE wakes SET finished_at=?, note='hub restarted' WHERE finished_at IS NULL",
                         (time.time(),))
         os.chmod(db_path, 0o600)
+        # Global silence: while set, nothing is pushed to or wakes any agent. Kept in the database so that a hub
+        # restart cannot lift it. Messages are stored as usual and go out once it is lifted.
+        row = self.db.execute("SELECT value FROM settings WHERE key='frozen'").fetchone()
+        self.frozen: Optional[Dict[str, Any]] = json.loads(row[0]) if row else None
         self.online: Dict[str, Set[Conn]] = {}
         self.session_owner: Dict[str, str] = {}      # session_id -> agent name (including non-team agents)
         self.waiters: Dict[str, Set["asyncio.Future[None]"]] = {}
@@ -242,7 +250,8 @@ class Hub:
         except Exception as e:  # noqa: BLE001 - report every failure to the client
             resp = {"id": rid, "ok": False, "error": str(e)}
         if conn.name:
-            resp["unread"] = self._unread_count(conn.name, held=False)  # clients prompt the agent with this
+            # clients prompt the agent with this
+            resp["unread"] = 0 if self.frozen else self._unread_count(conn.name, held=False)
         try:
             conn.writer.write((json.dumps(resp) + "\n").encode())
             await conn.writer.drain()
@@ -436,7 +445,7 @@ class Hub:
         return any(difflib.SequenceMatcher(None, text, o, autojunk=False).ratio() >= LOOP_SIMILARITY for o in own)
 
     def _post(self, sender: str, targets: List[str], body: str, thread_id: Optional[str],
-              kind: str) -> Dict[str, Any]:
+              kind: str, quiet: bool = False) -> Dict[str, Any]:
         recipients = self._resolve_recipients(sender, targets)
         hop = 0
         if thread_id:
@@ -446,8 +455,8 @@ class Hub:
             thread_id = "t-" + uuid.uuid4().hex[:8]
         msg_id = "m-" + uuid.uuid4().hex[:10]
         now = time.time()
-        held = first_held = False
-        if len(recipients) == 1 and targets == recipients and recipients[0] != HUMAN:
+        held, first_held = quiet, False
+        if not quiet and len(recipients) == 1 and targets == recipients and recipients[0] != HUMAN:
             held = self._is_ack_loop(sender, recipients[0], body, thread_id, kind, now)
             first_held = held and not self.db.execute(
                 "SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.thread_id=? AND d.held=1 "
@@ -464,14 +473,60 @@ class Hub:
             for r in recipients:
                 self._notify(r)
         log("msg %s [%s] %s -> %s (thread %s)%s" % (msg_id, kind, sender, ",".join(recipients), thread_id,
-                                                    " held: acknowledgement loop" if held else ""))
+                                                    " quiet" if quiet else " held: acknowledgement loop" if held else ""))
         if first_held:
             self._system_notice(
                 "%s and %s kept sending each other near-identical short messages in thread %s, so youchat stopped "
                 "waking %s for them. Nothing is lost: the messages stay in its inbox, and a task, a question or a "
                 "message with new content still wakes it." % (sender, recipients[0], thread_id, recipients[0]))
         return {"id": msg_id, "thread_id": thread_id, "recipients": recipients, "kind": kind, "held": held,
+                "frozen": (self.frozen or {}).get("reason", ""),
                 "offline": [r for r in recipients if r not in self.online]}
+
+    # -- global silence ------------------------------------------------------------------
+    def _tell_teams(self, body: str) -> List[str]:
+        """Leave a message in every member's inbox without waking anyone."""
+        told = []
+        for r in self.db.execute("SELECT name FROM teams WHERE status='active' ORDER BY name").fetchall():
+            try:
+                self._post("youchat", ["team:" + r[0]], body, None, "chat", quiet=True)
+                told.append(r[0])
+            except ValueError:  # a team without members
+                pass
+        return told
+
+    def _require_human(self, conn: Conn) -> None:
+        self._require(conn)
+        if conn.kind != "human":
+            raise ValueError("only the user can change the global silence")
+
+    def op_freeze(self, conn: Conn, reason: str) -> Dict[str, Any]:
+        self._require_human(conn)
+        if self.frozen:
+            return dict(self.frozen, already=True)
+        self.frozen = {"since": time.time(), "reason": str(reason)[:500]}
+        self.db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('frozen', ?)",
+                        (json.dumps(self.frozen, ensure_ascii=False),))
+        log("frozen:", self.frozen["reason"])
+        teams = self._tell_teams("[全体静默] %s 所有成员立即停止工作并结束本轮，不发消息、不派单，等用户回复。"
+                                 "如果看到本条时后面已有“静默解除”，忽略本条。" % self.frozen["reason"])
+        return dict(self.frozen, already=False, teams=teams)
+
+    def op_unfreeze(self, conn: Conn) -> Dict[str, Any]:
+        self._require_human(conn)
+        if not self.frozen:
+            return {"was_frozen": False}
+        self._tell_teams("[静默解除] 用户已恢复工作，按各自职责继续。")
+        self.frozen = None
+        self.db.execute("DELETE FROM settings WHERE key='frozen'")
+        log("unfrozen")
+        for name in list(self.waiters):
+            self._notify(name)
+        self._poke_runners()
+        return {"was_frozen": True}
+
+    def op_freeze_status(self, conn: Conn) -> Dict[str, Any]:
+        return dict(self.frozen or {}, frozen=bool(self.frozen))
 
     def _system_notice(self, body: str) -> None:
         """Tell the user something (budget exhausted, agent stuck...) via the 'human' inbox."""
@@ -658,6 +713,8 @@ class Hub:
             if lease["expires"] < now:
                 log("wake lease expired:", a)
                 del self.leases[a]
+        if self.frozen:
+            return []
         rows = self.db.execute(
             "SELECT m.*, t.status AS team_status, t.charter AS charter FROM members m "
             "JOIN teams t ON t.name = m.team WHERE m.host=? ORDER BY m.joined_at", (host,)).fetchall()
@@ -823,7 +880,7 @@ class Hub:
 
     def op_pty_claim(self, conn: Conn, agent: str, session_id: str, ids: List[str]) -> List[Dict[str, Any]]:
         """Grant one PTY notification per delivery. Inbox reads are a separate event."""
-        if conn.watching != agent or not ids or len(ids) > 50:
+        if self.frozen or conn.watching != agent or not ids or len(ids) > 50:
             return []
         rows = self.db.execute(
             "SELECT agent,session_id,cli FROM members WHERE agent=? OR (session_id=? AND session_id!='')",
@@ -866,6 +923,8 @@ class Hub:
         self.last_watch[agent] = time.time()
 
         def fetch() -> List[Dict[str, Any]]:
+            if self.frozen:
+                return []
             seq = int(after_seq)
             if seq > 0:
                 max_seq = int(self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM messages").fetchone()[0])

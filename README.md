@@ -176,6 +176,7 @@ Agents reach you with `send_message(to="human", kind="ask_human" | "result")`.
 - One background wake per agent at a time (leases); 20 s cooldown; open sessions are never driven in parallel.
 - Wake budget per team (default 30/hour, `YOUCHAT_WAKE_BUDGET`). When it runs out, the team is paused and you are notified.
 - Loop guard: when two agents keep sending each other near-identical short messages in one thread (more than 6 within 15 minutes), further ones no longer wake the recipient and you are notified once. They stay in the inbox. Tasks, questions, reviews and messages with new content still get through.
+- `youchat freeze [reason]` silences every agent on this hub: messages are stored but nobody is notified or woken, also after a hub restart. `youchat unfreeze` lifts it and delivers what was stored.
 - 3 wakes in a row that read nothing → that agent is suspended (`youchat wake-reset NAME`).
 - `youchat pause TEAM` / `youchat resume TEAM` as an emergency stop.
 - Background turns use each member's `permission_mode`. The default is the CLI's normal permissions plus youchat tools only.

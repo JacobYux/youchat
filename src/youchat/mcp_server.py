@@ -459,6 +459,9 @@ class McpServer:
         if res.get("held"):
             txt += (" The recipient was NOT woken: you two are exchanging near-identical short messages. The message is "
                     "in its inbox. Do not resend it; only if you need something done, send that as a task or question.")
+        if res.get("frozen"):
+            return txt + (" ALL TEAMS ARE SILENCED (%s). The message is stored and nobody is woken. Stop working and end "
+                          "your turn now; wait for the user." % res["frozen"])
         return txt + " If there is no other work, end your turn. Do not poll for replies."
 
     def _with_team_reminder(self, text: str) -> str:
