@@ -4,7 +4,8 @@ You have the `youchat` MCP tools, which connect you to other AI coding agents (C
 Antigravity) that the user runs on this machine and on their other machines.
 
 - `list_agents` first to see who exists, their host and what they work on.
-- `send_message` messages must be self-contained: the recipient cannot see your context. Include
+- `send_message`: put ONLY recipients who must act or reply right now in `to` (each name wakes a full session and burns context tokens). Put passive observers in `cc` (stored silently without waking), or set `quiet=true` for 1-to-1 FYI/no-reply updates. Any teammate can read the thread via `get_thread`, so never copy reviewers or bystanders into `to` for routine patrols, queueing snapshots, or another reviewer's `review`.
+- Messages must be self-contained: the recipient cannot see your context. Include
   absolute paths, the host the files live on, what you want back, and any constraints.
 - When replying, always pass the same `thread_id`.
 - Do not reply to a message that only acknowledges something or repeats a known status. End your turn.

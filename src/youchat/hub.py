@@ -43,16 +43,19 @@ CREATE TABLE IF NOT EXISTS messages (
     thread_id  TEXT NOT NULL,
     sender     TEXT NOT NULL,
     recipient  TEXT NOT NULL,      -- as addressed: an agent name, a comma list, or '*'
+    cc         TEXT NOT NULL DEFAULT '',
     body       TEXT NOT NULL,
     hop        INTEGER NOT NULL,   -- position in thread
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'chat'
 );
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id, seq);
 CREATE TABLE IF NOT EXISTS deliveries (
     message_id TEXT NOT NULL,
     recipient  TEXT NOT NULL,
     read_at    REAL,
-    held       INTEGER NOT NULL DEFAULT 0,  -- 1 = in the inbox, but never triggers a turn (loop guard)
+    held       INTEGER NOT NULL DEFAULT 0,  -- 1 = stored without waking (cc, quiet, wake policy, or loop guard)
+    cc         INTEGER NOT NULL DEFAULT 0,  -- 1 = silent copy / FYI (digest in check_inbox unless include_cc=true)
     PRIMARY KEY (message_id, recipient)
 );
 CREATE INDEX IF NOT EXISTS deliveries_unread ON deliveries(recipient, read_at);
@@ -130,9 +133,13 @@ def _migrate(db: sqlite3.Connection) -> None:
     cols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
     if "kind" not in cols:
         db.execute("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'")
+    if "cc" not in cols:
+        db.execute("ALTER TABLE messages ADD COLUMN cc TEXT NOT NULL DEFAULT ''")
     cols = {r[1] for r in db.execute("PRAGMA table_info(deliveries)")}
     if "held" not in cols:
         db.execute("ALTER TABLE deliveries ADD COLUMN held INTEGER NOT NULL DEFAULT 0")
+    if "cc" not in cols:
+        db.execute("ALTER TABLE deliveries ADD COLUMN cc INTEGER NOT NULL DEFAULT 0")
 
 
 def log(*a: Any) -> None:
@@ -277,26 +284,59 @@ class Hub:
         return conn.name
 
     def _unread_count(self, name: str, held: bool = True) -> int:
-        """Unread messages of `name`; held=False leaves out those the loop guard keeps from waking it."""
+        """Unread messages of `name`; held=False leaves out silent CC, muted, and loop-held rows."""
         row = self.db.execute(
             "SELECT COUNT(*) FROM deliveries WHERE recipient=? AND read_at IS NULL AND (? OR held=0)",
             (name, int(held))).fetchone()
         return int(row[0])
 
+    def _cc_unread_count(self, name: str) -> int:
+        row = self.db.execute(
+            "SELECT COUNT(*) FROM deliveries WHERE recipient=? AND read_at IS NULL AND cc=1", (name,)).fetchone()
+        return int(row[0])
+
     def _agent_names(self) -> List[str]:
         return [r[0] for r in self.db.execute("SELECT name FROM agents ORDER BY name")]
 
-    def _fetch_unread(self, name: str, limit: int, mark: bool) -> Dict[str, Any]:
+    def _fetch_unread(self, name: str, limit: int, mark: bool, include_cc: bool = False) -> Dict[str, Any]:
+        lim = max(1, min(int(limit), 200))
+        if include_cc:
+            rows = self.db.execute(
+                """SELECT m.*, d.cc AS delivery_cc FROM deliveries d JOIN messages m ON m.id = d.message_id
+                   WHERE d.recipient=? AND d.read_at IS NULL ORDER BY d.cc ASC, m.seq ASC LIMIT ?""",
+                (name, lim)).fetchall()
+            msgs = [dict(r) for r in rows]
+            if mark and msgs:
+                now = time.time()
+                self.db.executemany("UPDATE deliveries SET read_at=? WHERE message_id=? AND recipient=?",
+                                    [(now, m["id"], name) for m in msgs])
+            return {"messages": msgs, "remaining": self._unread_count(name)}
         rows = self.db.execute(
-            """SELECT m.* FROM deliveries d JOIN messages m ON m.id = d.message_id
-               WHERE d.recipient=? AND d.read_at IS NULL ORDER BY m.seq LIMIT ?""",
-            (name, max(1, min(int(limit), 200)))).fetchall()
+            """SELECT m.*, d.cc AS delivery_cc FROM deliveries d JOIN messages m ON m.id = d.message_id
+               WHERE d.recipient=? AND d.read_at IS NULL AND d.cc=0 ORDER BY m.seq LIMIT ?""",
+            (name, lim)).fetchall()
         msgs = [dict(r) for r in rows]
-        if mark and msgs:
+        cc_rows = self.db.execute(
+            """SELECT m.id, m.thread_id, m.sender, m.kind, m.body, m.created_at
+               FROM deliveries d JOIN messages m ON m.id = d.message_id
+               WHERE d.recipient=? AND d.read_at IS NULL AND d.cc=1 ORDER BY m.seq""",
+            (name,)).fetchall()
+        if mark and (msgs or cc_rows):
             now = time.time()
-            self.db.executemany("UPDATE deliveries SET read_at=? WHERE message_id=? AND recipient=?",
-                                [(now, m["id"], name) for m in msgs])
-        return {"messages": msgs, "remaining": self._unread_count(name)}
+            ids = [(now, m["id"], name) for m in msgs] + [(now, r["id"], name) for r in cc_rows]
+            self.db.executemany("UPDATE deliveries SET read_at=? WHERE message_id=? AND recipient=?", ids)
+        rem = int(self.db.execute(
+            "SELECT COUNT(*) FROM deliveries WHERE recipient=? AND read_at IS NULL AND cc=0", (name,)).fetchone()[0])
+        out: Dict[str, Any] = {"messages": msgs, "remaining": rem}
+        if cc_rows:
+            out["cc_messages"] = [{
+                "id": r["id"], "thread_id": r["thread_id"], "sender": r["sender"], "kind": r["kind"],
+                "created_at": r["created_at"],
+                "preview": ((r["body"] or "").strip().splitlines() or [""])[0][:100],
+            } for r in cc_rows[-10:]]
+            if len(cc_rows) > 10:
+                out["cc_omitted"] = len(cc_rows) - 10
+        return out
 
     def _notify(self, name: str) -> None:
         for fut in list(self.waiters.get(name, ())):
@@ -366,14 +406,15 @@ class Hub:
                     "SELECT 1 FROM messages WHERE sender=? UNION SELECT 1 FROM deliveries WHERE recipient=? "
                     "UNION SELECT 1 FROM members WHERE agent=?", (old, old, old)).fetchone():
                 self.db.execute("DELETE FROM agents WHERE name=?", (old,))  # unused throwaway identity
-        return {"name": name, "unread": self._unread_count(name), "teams": self._teams_of(name)}
+        return {"name": name, "unread": self._unread_count(name, held=False), "teams": self._teams_of(name)}
 
     def op_agents(self, conn: Conn) -> List[Dict[str, Any]]:
         out = []
         for r in self.db.execute("SELECT * FROM agents ORDER BY last_seen DESC"):
             d = dict(r)
             d["online"] = d["name"] in self.online
-            d["unread"] = self._unread_count(d["name"])
+            d["unread"] = self._unread_count(d["name"], held=False)
+            d["unread_cc"] = self._cc_unread_count(d["name"])
             d["teams"] = [m["team"] for m in self.db.execute("SELECT team FROM members WHERE agent=?", (d["name"],))]
             out.append(d)
         return out
@@ -408,8 +449,34 @@ class Hub:
             raise ValueError("no recipients (nobody else in that audience yet)")
         return recipients
 
-    def op_send(self, conn: Conn, to: Any, body: str, thread_id: Optional[str] = None,
-                kind: str = "chat") -> Dict[str, Any]:
+    @staticmethod
+    def _parse_targets(raw: Any) -> List[str]:
+        if raw is None:
+            return []
+        items = raw if isinstance(raw, list) else [t.strip() for t in str(raw).split(",")]
+        return [t for t in items if t]
+
+    def _wake_policy_holds(self, sender: str, recipient: str, kind: str) -> bool:
+        """True when recipient's active team member policy silences wakes for this message kind."""
+        if recipient == HUMAN or sender == "youchat" or kind == "ask_human":
+            return False
+        if self.db.execute("SELECT 1 FROM agents WHERE name=? AND kind='human'", (sender,)).fetchone():
+            return False
+        rows = self.db.execute(
+            "SELECT m.options FROM members m JOIN teams t ON t.name=m.team WHERE m.agent=? AND t.status='active'",
+            (recipient,)).fetchall()
+        if not rows:
+            return False
+        for r in rows:
+            opts = json.loads(r["options"] or "{}")
+            wk = [str(k).lower() for k in (opts.get("wake_kinds") or [])]
+            mk = [str(k).lower() for k in (opts.get("mute_kinds") or [])]
+            if not ((wk and kind not in wk) or (kind in mk)):
+                return False
+        return True
+
+    def op_send(self, conn: Conn, to: Any = "", body: str = "", thread_id: Optional[str] = None,
+                kind: str = "chat", cc: Any = None, quiet: bool = False) -> Dict[str, Any]:
         sender = self._require(conn)
         if not isinstance(body, str) or not body.strip():
             raise ValueError("body must be a non-empty string")
@@ -418,9 +485,11 @@ class Hub:
         kind = (kind or "chat").lower()
         if kind not in MESSAGE_KINDS:
             raise ValueError("invalid kind %r; use one of: %s" % (kind, ", ".join(MESSAGE_KINDS)))
-        targets = to if isinstance(to, list) else [t.strip() for t in str(to).split(",")]
-        targets = [t for t in targets if t]
-        return self._post(sender, targets, body, thread_id, kind)
+        targets = self._parse_targets(to)
+        cc_targets = self._parse_targets(cc)
+        if not targets and not cc_targets:
+            raise ValueError("specify at least one recipient in 'to' or 'cc'")
+        return self._post(sender, targets, body, thread_id, kind, quiet=bool(quiet), cc_targets=cc_targets)
 
     def _is_ack_loop(self, sender: str, recipient: str, body: str, thread_id: str, kind: str, now: float) -> bool:
         def light(k: str, text: str) -> bool:
@@ -445,43 +514,68 @@ class Hub:
         return any(difflib.SequenceMatcher(None, text, o, autojunk=False).ratio() >= LOOP_SIMILARITY for o in own)
 
     def _post(self, sender: str, targets: List[str], body: str, thread_id: Optional[str],
-              kind: str, quiet: bool = False) -> Dict[str, Any]:
-        recipients = self._resolve_recipients(sender, targets)
+              kind: str, quiet: bool = False, cc_targets: Optional[List[str]] = None) -> Dict[str, Any]:
+        cc_targets = cc_targets or []
+        to_recips = self._resolve_recipients(sender, targets) if targets else []
+        cc_recips = [r for r in (self._resolve_recipients(sender, cc_targets) if cc_targets else [])
+                     if r not in to_recips]
+        if not to_recips and not cc_recips:
+            raise ValueError("no recipients (nobody else in that audience yet)")
         hop = 0
         if thread_id:
             row = self.db.execute("SELECT MAX(hop) FROM messages WHERE thread_id=?", (thread_id,)).fetchone()
             hop = 0 if row[0] is None else row[0] + 1
         else:
             thread_id = "t-" + uuid.uuid4().hex[:8]
-        msg_id = "m-" + uuid.uuid4().hex[:10]
-        now = time.time()
-        held, first_held = quiet, False
-        if not quiet and len(recipients) == 1 and targets == recipients and recipients[0] != HUMAN:
-            held = self._is_ack_loop(sender, recipients[0], body, thread_id, kind, now)
-            first_held = held and not self.db.execute(
+        msg_id, now = "m-" + uuid.uuid4().hex[:10], time.time()
+        loop_held, first_held = False, False
+        if not quiet and len(to_recips) == 1 and targets == to_recips and not cc_recips and to_recips[0] != HUMAN:
+            loop_held = self._is_ack_loop(sender, to_recips[0], body, thread_id, kind, now)
+            first_held = loop_held and not self.db.execute(
                 "SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.thread_id=? AND d.held=1 "
                 "AND m.created_at>? AND m.sender IN (?,?) AND d.recipient IN (?,?) LIMIT 1",
-                (thread_id, now - LOOP_WINDOW, sender, recipients[0], sender, recipients[0])).fetchone()
+                (thread_id, now - LOOP_WINDOW, sender, to_recips[0], sender, to_recips[0])).fetchone()
+        woken, muted, rows = [], [], []
+        for r in to_recips:
+            if quiet:
+                rows.append((msg_id, r, 1, 0 if sender == "youchat" else 1))
+            elif loop_held:
+                rows.append((msg_id, r, 1, 0))
+            elif self._wake_policy_holds(sender, r, kind):
+                muted.append(r)
+                rows.append((msg_id, r, 1, 1))
+            else:
+                woken.append(r)
+                rows.append((msg_id, r, 0, 0))
+        rows.extend((msg_id, r, 1, 1) for r in cc_recips)
+        has_teams = sender != "youchat" and bool(self.db.execute("SELECT 1 FROM teams LIMIT 1").fetchone())
+        non_members = [r for r in to_recips + cc_recips if has_teams and r != HUMAN and r not in self.online
+                       and not self.db.execute("SELECT 1 FROM members WHERE agent=?", (r,)).fetchone()]
         self.db.execute("BEGIN")
         self.db.execute(
-            "INSERT INTO messages(id, thread_id, sender, recipient, body, hop, created_at, kind) VALUES(?,?,?,?,?,?,?,?)",
-            (msg_id, thread_id, sender, ",".join(targets), body, hop, now, kind))
-        self.db.executemany("INSERT INTO deliveries(message_id, recipient, held) VALUES(?,?,?)",
-                            [(msg_id, r, int(held)) for r in recipients])
+            "INSERT INTO messages(id, thread_id, sender, recipient, cc, body, hop, created_at, kind) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (msg_id, thread_id, sender, ",".join(targets), ",".join(cc_targets), body, hop, now, kind))
+        self.db.executemany("INSERT INTO deliveries(message_id, recipient, held, cc) VALUES(?,?,?,?)", rows)
         self.db.execute("COMMIT")
-        if not held:
-            for r in recipients:
-                self._notify(r)
-        log("msg %s [%s] %s -> %s (thread %s)%s" % (msg_id, kind, sender, ",".join(recipients), thread_id,
-                                                    " quiet" if quiet else " held: acknowledgement loop" if held else ""))
+        for r in woken:
+            self._notify(r)
+        tags = (["quiet"] if quiet else []) + (["held: acknowledgement loop"] if loop_held else []) + (
+            ["muted=%s" % ",".join(muted)] if muted else [])
+        log("msg %s [%s] %s -> %s%s (thread %s)%s" % (
+            msg_id, kind, sender, ",".join(to_recips) or "-",
+            (" cc=" + ",".join(cc_recips)) if cc_recips else "", thread_id,
+            (" " + " ".join(tags)) if tags else ""))
         if first_held:
             self._system_notice(
                 "%s and %s kept sending each other near-identical short messages in thread %s, so youchat stopped "
                 "waking %s for them. Nothing is lost: the messages stay in its inbox, and a task, a question or a "
-                "message with new content still wakes it." % (sender, recipients[0], thread_id, recipients[0]))
-        return {"id": msg_id, "thread_id": thread_id, "recipients": recipients, "kind": kind, "held": held,
+                "message with new content still wakes it." % (sender, to_recips[0], thread_id, to_recips[0]))
+        return {"id": msg_id, "thread_id": thread_id, "recipients": to_recips, "cc": cc_recips, "woken": woken,
+                "muted": muted, "non_members": non_members, "kind": kind, "quiet": bool(quiet),
+                "held": bool(loop_held or (bool(quiet) and sender != "youchat")), "loop_held": bool(loop_held),
                 "frozen": (self.frozen or {}).get("reason", ""),
-                "offline": [r for r in recipients if r not in self.online]}
+                "offline": [r for r in to_recips if r not in self.online]}
 
     # -- global silence ------------------------------------------------------------------
     def _tell_teams(self, body: str) -> List[str]:
@@ -583,6 +677,24 @@ class Hub:
                 self._poke_runners()
         return self._team_dict(name)
 
+    @staticmethod
+    def _clean_member_options(options: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(options)
+        for key in ("wake_kinds", "mute_kinds"):
+            if key not in out:
+                continue
+            val = out[key]
+            if val is None or val == [] or val == "":
+                out[key] = None
+                continue
+            items = val if isinstance(val, list) else [x.strip() for x in str(val).split(",")]
+            cleaned = list(dict.fromkeys(str(x).strip().lower() for x in items if str(x).strip()))
+            bad = [k for k in cleaned if k not in MESSAGE_KINDS]
+            if bad:
+                raise ValueError("invalid %s: %s (allowed: %s)" % (key, ", ".join(bad), ", ".join(MESSAGE_KINDS)))
+            out[key] = cleaned or None
+        return out
+
     def op_team_add(self, conn: Conn, team: str, agent: str, options: Optional[Dict[str, Any]] = None,
                     **fields: Any) -> Dict[str, Any]:
         self._team_row(team)
@@ -591,6 +703,8 @@ class Hub:
         bad = set(fields) - set(MEMBER_FIELDS)
         if bad:
             raise TypeError("unexpected member field(s): %s" % ", ".join(sorted(bad)))
+        if options is not None:
+            options = self._clean_member_options(options)
         now = time.time()
         if not self.db.execute("SELECT 1 FROM agents WHERE name=?", (agent,)).fetchone():
             # Placeholder so others can already address (and queue messages for) a not-yet-started member.
@@ -602,7 +716,11 @@ class Hub:
             sets = {k: v for k, v in fields.items() if v is not None}
             if options is not None:
                 merged = json.loads(existing["options"] or "{}")
-                merged.update(options)
+                for k, v in options.items():
+                    if k in ("wake_kinds", "mute_kinds") and v is None:
+                        merged.pop(k, None)
+                    else:
+                        merged[k] = v
                 sets["options"] = json.dumps(merged, ensure_ascii=False)
             for k, v in sets.items():
                 self.db.execute("UPDATE members SET %s=? WHERE team=? AND agent=?" % k, (str(v), team, agent))
@@ -612,7 +730,7 @@ class Hub:
             vals = {k: str(fields.get(k) or dfl.get(k) or "") for k in MEMBER_FIELDS}
             opts = dict(dfl.get("options") or {})
             if options:
-                opts.update(options)
+                opts.update({k: v for k, v in options.items() if not (k in ("wake_kinds", "mute_kinds") and v is None)})
             self.db.execute(
                 "INSERT INTO members(team, agent, %s, options, joined_at) VALUES(?,?,%s,?,?)"
                 % (", ".join(MEMBER_FIELDS), ",".join("?" * len(MEMBER_FIELDS))),
@@ -961,8 +1079,8 @@ class Hub:
             msgs = fetch()
         return msgs
 
-    def op_inbox(self, conn: Conn, limit: int = 20, peek: bool = False) -> Dict[str, Any]:
-        return self._fetch_unread(self._require(conn), limit, mark=not peek)
+    def op_inbox(self, conn: Conn, limit: int = 20, peek: bool = False, include_cc: bool = False) -> Dict[str, Any]:
+        return self._fetch_unread(self._require(conn), limit, mark=not peek, include_cc=bool(include_cc))
 
     def op_thread(self, conn: Conn, thread_id: str, limit: int = 200) -> List[Dict[str, Any]]:
         rows = self.db.execute(

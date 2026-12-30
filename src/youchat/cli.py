@@ -45,14 +45,34 @@ def cmd_mcp(a: argparse.Namespace) -> None:
 
 def cmd_send(a: argparse.Namespace) -> None:
     body = sys.stdin.read() if a.body == ["-"] else " ".join(a.body)
-    res = _client(a.as_name).call("send", {"to": a.to, "body": body, "thread_id": a.thread})
-    print("sent %s -> %s (thread %s)%s" % (res["id"], ", ".join(res["recipients"]), res["thread_id"],
-                                            "  offline: " + ", ".join(res["offline"]) if res["offline"] else ""))
+    to = "" if a.to == "-" else a.to
+    payload = {"to": to, "body": body, "thread_id": a.thread, "kind": a.kind}
+    if a.cc:
+        payload["cc"] = a.cc
+    if a.quiet:
+        payload["quiet"] = True
+    res = _client(a.as_name).call("send", payload)
+    parts = []
+    if res.get("recipients"):
+        parts.append(", ".join(res["recipients"]))
+    if res.get("cc"):
+        parts.append("cc: " + ", ".join(res["cc"]))
+    extra = ""
+    if res.get("offline") and not res.get("quiet"):
+        extra += "  offline: " + ", ".join(res["offline"])
+    if res.get("quiet"):
+        extra += "  (quiet)"
+    if res.get("muted"):
+        extra += "  muted: " + ", ".join(res["muted"])
+    print("sent [%s] %s -> %s (thread %s)%s" % (res["kind"], res["id"], " | ".join(parts) or "-", res["thread_id"], extra))
 
 
 def cmd_inbox(a: argparse.Namespace) -> None:
     c = _client(a.as_name)
-    res = c.call("inbox", {"peek": a.peek})
+    args = {"peek": a.peek}
+    if a.include_cc:
+        args["include_cc"] = True
+    res = c.call("inbox", args)
     print(fmt_inbox(res, "No unread messages for %s." % c.name))
 
 
@@ -61,8 +81,9 @@ def cmd_agents(a: argparse.Namespace) -> None:
     if not rows:
         print("(no agents yet)")
     for r in rows:
-        print("%-32s %-12s %-14s %-8s unread=%-3d %s" % (
-            r["name"], r["kind"], r["host"], "online" if r["online"] else "offline", r["unread"],
+        cc = (" cc=%d" % r["unread_cc"]) if r.get("unread_cc") else ""
+        print("%-32s %-12s %-14s %-8s unread=%-3d%s %s" % (
+            r["name"], r["kind"], r["host"], "online" if r["online"] else "offline", r["unread"], cc,
             r["description"]))
 
 
@@ -824,7 +845,8 @@ def cmd_tail(a: argparse.Namespace) -> None:
         if flt.startswith("t-"):
             rows = [m for m in rows if m.get("thread_id") == flt]
         elif members:
-            rows = [m for m in rows if m["sender"] in members or (set(m["recipient"].split(",")) & members)]
+            rows = [m for m in rows if m["sender"] in members
+                    or (set((m["recipient"] + "," + (m.get("cc") or "")).split(",")) & members)]
         if first and flt:
             rows = rows[-a.n:]
         for m in rows:
@@ -925,8 +947,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     sub.add_parser("setup", help="print MCP registration commands for claude/codex/agy").set_defaults(fn=cmd_setup)
 
     s = sub.add_parser("send", help="send a message as a human")
-    s.add_argument("to")
+    s.add_argument("to", help="recipient(s), or '-' when sending only via --cc")
     s.add_argument("body", nargs="+", help="message text, or '-' to read stdin")
+    s.add_argument("--cc", help="silent copy recipients (stored without waking)")
+    s.add_argument("--quiet", action="store_true", help="store without waking any recipient")
+    s.add_argument("--kind", default="chat", help="message kind (chat/task/handoff/question/result/review_request/review/ask_human)")
     s.add_argument("--thread")
     s.add_argument("--as", dest="as_name")
     s.set_defaults(fn=cmd_send)
@@ -934,6 +959,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     s = sub.add_parser("inbox", help="read your (human) inbox")
     s.add_argument("--as", dest="as_name")
     s.add_argument("--peek", action="store_true", help="do not mark as read")
+    s.add_argument("--include-cc", action="store_true", help="show full bodies of silent CC/FYI messages")
     s.set_defaults(fn=cmd_inbox)
 
     s = sub.add_parser("thread", help="show a thread")

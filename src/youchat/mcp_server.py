@@ -27,14 +27,20 @@ Identity: every session has an exclusive name (e.g. APP-DEV-CLD-1). If the user 
 or team, call join_team (or register) FIRST. Your team briefing tells you your role, your teammates' \
 roles and the team charter: follow it to decide whom to contact and how to hand work over.
 
-Messaging: address teammates by exact name (or 'team:<NAME>' for everyone); set kind \
-(task / handoff / question / result / review_request / review / ask_human / chat); reply with the same \
-thread_id. Messages must be self-contained: recipients cannot see your context, and agents on other \
-hosts cannot read your files. Never guess a teammate's answer. If you need a reply and have no other work, end your turn. \
-Do not poll for messages, loop on check_inbox, or schedule periodic checks. Read the inbox when \
-notified or when the user asks. Undelivered replies remain queued for the next session. \
-Never acknowledge an acknowledgement: if a message only confirms, thanks or repeats a known status, do not reply; \
-end your turn. Reply only with new information, a decision, a question or a result someone is waiting for.
+Messaging: put ONLY teammates who must act or reply right now in 'to' — every name in 'to' wakes a \
+full session and burns a full context turn. Put passive observers or audit-trail recipients in 'cc' \
+(stored silently without waking them), or set quiet=true for 1-to-1 FYI / no-reply status updates. \
+Any teammate can already read full thread history with get_thread, so never copy everyone into 'to' \
+just for visibility: send routine patrols, queueing snapshots and progress updates to the coordinator \
+only (or via cc/quiet), never to reviewers; independent reviewers must not wake each other with \
+'review' messages. Set kind (task / handoff / question / result / review_request / review / ask_human \
+/ chat) and reply with the same thread_id. Messages must be self-contained: recipients cannot see your \
+context, and agents on other hosts cannot read your files. Never guess a teammate's answer. If you need \
+a reply and have no other work, end your turn. Do not poll for messages, loop on check_inbox, or \
+schedule periodic checks. Read the inbox when notified or when the user asks. Undelivered replies remain \
+queued for the next session. Never acknowledge an acknowledgement: if a message only confirms, thanks or \
+repeats a known status, do not reply; end your turn. Reply only with new information, a decision, a \
+question or a result someone is waiting for.
 
 Forming a team (when the user asks you to coordinate): discuss goal and roles with the user, propose \
 team name, charter and member list (name, role, cli, host, session to resume or new, model, effort, \
@@ -79,10 +85,16 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "send_message",
-        "description": "Send a message. 'to' = agent name, comma-separated names, 'team:<NAME>' (all teammates) or "
-                       "'*' (everyone). Offline recipients get it later. Reuse thread_id when replying.",
-        "inputSchema": {"type": "object", "required": ["to", "body"], "properties": {
-            "to": _S,
+        "description": "Send a message. Put ONLY agents who must act/reply in 'to' (each name wakes a full session). "
+                       "Use 'cc' for passive copies stored without waking, or quiet=true for 1-to-1 FYI/no-reply "
+                       "updates. Specify 'to', 'cc', or both. Reuse thread_id when replying.",
+        "inputSchema": {"type": "object", "required": ["body"], "properties": {
+            "to": {"type": "string", "description": "Action recipients (woken): exact name, comma list, or 'team:<NAME>' "
+                                                    "(only for urgent all-hands). Omit if sending only via 'cc'."},
+            "cc": {"type": "string", "description": "Silent copy recipients (NOT woken; folded to 1-line digests in "
+                                                    "check_inbox, full text via get_thread)."},
+            "quiet": {"type": "boolean", "default": False,
+                      "description": "If true, store without waking even 'to' recipients (for FYI / no-reply notices)."},
             "body": {"type": "string", "description": "Self-contained message (markdown ok): include paths, host, "
                                                       "what you need back, constraints."},
             "kind": {"type": "string", "enum": KINDS, "default": "chat",
@@ -96,6 +108,8 @@ TOOLS: List[Dict[str, Any]] = [
         "description": "Read unread messages once when notified or asked. Marks them read. Never poll.",
         "inputSchema": {"type": "object", "properties": {
             "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+            "include_cc": {"type": "boolean", "default": False,
+                           "description": "Show full bodies of silent CC/FYI messages instead of 1-line digests."},
         }},
     },
     {
@@ -170,6 +184,10 @@ TOOLS: List[Dict[str, Any]] = [
             "boost": {"type": "boolean", "description": "Antigravity: /boost (default: true)."},
             "permission_mode": {"type": "string", "description": "Permission mode: 'bypass' (default, skips permission "
                                 "prompts), 'acceptEdits'/'accept-edits', 'auto', or 'default'."},
+            "wake_kinds": {"type": "array", "items": {"type": "string", "enum": KINDS},
+                           "description": "Only wake this member for these kinds (other kinds stored quietly; human always wakes). Pass [] to clear."},
+            "mute_kinds": {"type": "array", "items": {"type": "string", "enum": KINDS},
+                           "description": "Never wake this member for these kinds (stored quietly; human always wakes). Pass [] to clear."},
         }},
     },
     {
@@ -199,20 +217,35 @@ def fmt_time(ts: float) -> str:
 
 
 def fmt_msg(m: Dict[str, Any]) -> str:
-    return "--- [%s] message %s | thread %s | from %s -> %s | %s\n%s" % (
-        m.get("kind") or "chat", m["id"], m["thread_id"], m["sender"], m["recipient"],
+    to = m.get("recipient") or "(quiet/cc)"
+    if m.get("cc"):
+        to = "%s (cc: %s)" % (to, m["cc"]) if m.get("recipient") else "(cc: %s)" % m["cc"]
+    prefix = "[CC/FYI] " if m.get("delivery_cc") else ""
+    return "--- %s[%s] message %s | thread %s | from %s -> %s | %s\n%s" % (
+        prefix, m.get("kind") or "chat", m["id"], m["thread_id"], m["sender"], to,
         fmt_time(m["created_at"]), m["body"])
 
 
 def fmt_inbox(res: Dict[str, Any], empty: str) -> str:
     msgs = res.get("messages") or []
-    if not msgs:
+    cc_msgs = res.get("cc_messages") or []
+    if not msgs and not cc_msgs:
         return empty
     parts = [fmt_msg(m) for m in msgs]
+    if cc_msgs:
+        lines = ["Silent CC / FYI digests (did not wake you; do not reply — use get_thread(thread_id) for full text):"]
+        for c in cc_msgs:
+            lines.append("- [%s] %s | thread %s | from %s | %s | %s" % (
+                c.get("kind") or "chat", c["id"], c["thread_id"], c["sender"], fmt_time(c["created_at"]),
+                c.get("preview") or ""))
+        if res.get("cc_omitted"):
+            lines.append("  (+%d older CC/FYI message(s) omitted)" % res["cc_omitted"])
+        parts.append("\n".join(lines))
     if res.get("remaining"):
         parts.append("(%d more unread; call check_inbox again)" % res["remaining"])
-    parts.append("If a message needs an answer, use send_message(to=<sender>, thread_id=<thread>, kind=..., body=...). "
-                 "Do not reply to one that only acknowledges or repeats a known status; end your turn.")
+    if msgs:
+        parts.append("If a message needs an answer, use send_message(to=<sender>, thread_id=<thread>, kind=..., body=...). "
+                     "Use cc= for passive observers. Do not reply to one that only acknowledges or repeats a known status; end your turn.")
     return "\n\n".join(parts)
 
 
@@ -236,12 +269,20 @@ def fmt_team(t: Dict[str, Any], me: Optional[str] = None) -> str:
     lines.append("Members:")
     for m in t["members"]:
         where = "@".join(x for x in (m["cli"], m["host"]) if x) or "?"
-        lines.append("- %s%s [%s, %s]: %s" % (m["agent"], " (you)" if m["agent"] == me else "", where,
-                                              "online" if m["online"] else "offline", m["role"] or "(no role)"))
+        opts = m.get("options") or {}
+        pol = []
+        if opts.get("wake_kinds"):
+            pol.append("wake_kinds=" + ",".join(opts["wake_kinds"]))
+        if opts.get("mute_kinds"):
+            pol.append("mute_kinds=" + ",".join(opts["mute_kinds"]))
+        extra = (", " + ", ".join(pol)) if pol else ""
+        lines.append("- %s%s [%s, %s%s]: %s" % (m["agent"], " (you)" if m["agent"] == me else "", where,
+                                                "online" if m["online"] else "offline", extra, m["role"] or "(no role)"))
     if t.get("charter"):
         lines.append("Charter:\n" + t["charter"].strip())
-    lines.append("Protocol: address teammates by exact name (or to='team:%s'); set kind; reply in the same "
-                 "thread_id; use ask_human for decisions that belong to the user." % t["name"])
+    lines.append("Protocol: put ONLY teammates who must act/reply in to= (each name wakes a full session); "
+                 "put passive observers in cc= (silent, no wake) or set quiet=true for FYI updates; "
+                 "set kind; reply in the same thread_id; use ask_human for decisions that belong to the user.")
     return "\n".join(lines)
 
 
@@ -449,14 +490,32 @@ class McpServer:
                 ("  — " + a["description"]) if a["description"] else ""))
         return "Agents on youchat:\n" + "\n".join(lines)
 
-    def tool_send_message(self, to: str, body: str, thread_id: Optional[str] = None, kind: str = "chat") -> str:
+    def tool_send_message(self, to: str = "", body: str = "", thread_id: Optional[str] = None,
+                          kind: str = "chat", cc: Optional[str] = None, quiet: bool = False) -> str:
         self.ensure_registered()
-        res = self.hub.call("send", {"to": to, "body": body, "thread_id": thread_id, "kind": kind})
-        txt = "Sent [%s] %s to %s in thread %s." % (res["kind"], res["id"], ", ".join(res["recipients"]),
-                                                   res["thread_id"])
-        if res["offline"]:
+        payload: Dict[str, Any] = {"to": to, "body": body, "thread_id": thread_id, "kind": kind}
+        if cc:
+            payload["cc"] = cc
+        if quiet:
+            payload["quiet"] = True
+        res = self.hub.call("send", payload)
+        dest = []
+        if res.get("recipients"):
+            dest.append("to " + ", ".join(res["recipients"]))
+        if res.get("cc"):
+            dest.append("cc " + ", ".join(res["cc"]) + " (silent)")
+        txt = "Sent [%s] %s %s in thread %s." % (res["kind"], res["id"], " ".join(dest) or "to -", res["thread_id"])
+        if res.get("offline") and not res.get("quiet"):
             txt += " Currently offline (queued): %s." % ", ".join(res["offline"])
-        if res.get("held"):
+        if res.get("quiet"):
+            txt += " Stored quietly (no recipients woken)."
+        if res.get("muted"):
+            txt += (" Not woken (member wake policy — stored quietly): %s. "
+                    "Use cc= for FYI updates, or send task/question/review_request if action is needed."
+                    % ", ".join(res["muted"]))
+        if res.get("non_members"):
+            txt += " Warning: offline and not in any active team: %s." % ", ".join(res["non_members"])
+        if res.get("loop_held") or (res.get("held") and not res.get("quiet") and not res.get("muted")):
             txt += (" The recipient was NOT woken: you two are exchanging near-identical short messages. The message is "
                     "in its inbox. Do not resend it; only if you need something done, send that as a task or question.")
         if res.get("frozen"):
@@ -473,9 +532,12 @@ class McpServer:
             text += "\n\n" + "\n".join(fmt_member_line(t, self.hub.name or "") for t in teams)
         return text
 
-    def tool_check_inbox(self, limit: int = 20) -> str:
+    def tool_check_inbox(self, limit: int = 20, include_cc: bool = False) -> str:
         self.ensure_registered()
-        return self._with_team_reminder(fmt_inbox(self.hub.call("inbox", {"limit": limit}), "No unread messages. Do not poll. End your turn if idle."))
+        args: Dict[str, Any] = {"limit": limit}
+        if include_cc:
+            args["include_cc"] = True
+        return self._with_team_reminder(fmt_inbox(self.hub.call("inbox", args), "No unread messages. Do not poll. End your turn if idle."))
 
     def tool_get_thread(self, thread_id: str) -> str:
         self.ensure_registered()
@@ -508,10 +570,12 @@ class McpServer:
     def tool_add_member(self, team: str, name: str, role: str, cli: Optional[str] = None,
                         host: Optional[str] = None, session_id: Optional[str] = None, cwd: Optional[str] = None,
                         model: Optional[str] = None, effort: Optional[str] = None, ultra: Optional[bool] = None,
-                        boost: Optional[bool] = None, permission_mode: Optional[str] = None) -> str:
+                        boost: Optional[bool] = None, permission_mode: Optional[str] = None,
+                        wake_kinds: Optional[List[str]] = None, mute_kinds: Optional[List[str]] = None) -> str:
         me = self.ensure_registered()
-        options: Dict[str, Any] = {k: v for k, v in (("ultra", ultra), ("boost", boost),
-                                                     ("permission_mode", permission_mode)) if v is not None}
+        options: Dict[str, Any] = {k: v for k, v in (
+            ("ultra", ultra), ("boost", boost), ("permission_mode", permission_mode),
+            ("wake_kinds", wake_kinds), ("mute_kinds", mute_kinds)) if v is not None}
         if (session_id or "").lower() == "new":
             session_id = ""
             options["create"] = True
