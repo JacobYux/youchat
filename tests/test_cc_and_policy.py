@@ -138,6 +138,29 @@ class CcAndWakePolicy(unittest.TestCase):
         self.assertIn("wake policy", out)
         self.assertIn("GHOST", out)
 
+    def test_status_kind_hard_silent_and_mcp_feedback(self):
+        r = self.h.op_send(self.conns["RUN"], to="MAIN", body="job 999 submitted", kind="status")
+        self.assertEqual((r["recipients"], r["woken"], r["silent_kind"], r["held"]), (["MAIN"], [], True, True))
+        self.assertFalse(r["loop_held"])
+        self.assertEqual(self.watch("MAIN"), [])
+        self.assertEqual(self.watch("MAIN", pty=False), [])
+        self.assertEqual(self.candidates(), [])
+        c = hub.Conn(None)
+        c.watching = "MAIN"
+        self.assertEqual(self.h.op_pty_claim(c, "MAIN", "id-MAIN", [r["id"]]), [])
+        inbox = self.h.op_inbox(self.conns["MAIN"])
+        self.assertEqual(inbox["messages"], [])
+        self.assertEqual(len(inbox["cc_messages"]), 1)
+        self.assertEqual(inbox["cc_messages"][0]["kind"], "status")
+        # Human recipient still receives non-held delivery if addressed directly
+        rh = self.h.op_send(self.conns["RUN"], to="human", body="status ping", kind="status")
+        self.assertEqual(rh["woken"], ["human"])
+        server = mcp_server.McpServer()
+        with patch.object(server, "ensure_registered"), patch.object(server.hub, "call", return_value=r):
+            out = server.tool_send_message("MAIN", "job 999 submitted", kind="status")
+        self.assertIn("never wakes recipients", out)
+        self.assertNotIn("near-identical", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,10 +58,12 @@ def cmd_send(a: argparse.Namespace) -> None:
     if res.get("cc"):
         parts.append("cc: " + ", ".join(res["cc"]))
     extra = ""
-    if res.get("offline") and not res.get("quiet"):
+    if res.get("offline") and not res.get("quiet") and not res.get("silent_kind"):
         extra += "  offline: " + ", ".join(res["offline"])
     if res.get("quiet"):
         extra += "  (quiet)"
+    elif res.get("silent_kind"):
+        extra += "  (status/silent)"
     if res.get("muted"):
         extra += "  muted: " + ", ".join(res["muted"])
     print("sent [%s] %s -> %s (thread %s)%s" % (res["kind"], res["id"], " | ".join(parts) or "-", res["thread_id"], extra))
@@ -824,6 +826,60 @@ def cmd_service(a: argparse.Namespace) -> None:
               r.stderr.decode().strip() if r.returncode else "")
 
 
+def cmd_watch_slurm(a: argparse.Namespace) -> None:
+    from youchat.watch_slurm import SlurmWatcher, default_state_path, list_watchers, parse_job_ids
+    if a.list:
+        rows = list_watchers()
+        if not rows:
+            print("(no slurm watchers)")
+        for r in rows:
+            print("pid=%-7s %-7s %-18s %-14s jobs=%s  state=%s" % (
+                r.get("pid"), "alive" if r.get("alive") else "exited", r.get("agent"),
+                r.get("status"), ",".join(r.get("job_ids") or []), r.get("file")))
+        return
+    if not a.agent or not a.jobs:
+        raise SystemExit("usage: youchat watch-slurm <agent> <job_id...> [--ssh HOST] [--daemon]")
+    try:
+        jids = parse_job_ids(a.jobs)
+    except ValueError as e:
+        raise SystemExit("youchat watch-slurm: %s" % e)
+    state_file = os.path.expanduser(a.state_file) if a.state_file else default_state_path(a.label or "", jids)
+    if a.daemon:
+        log_path = os.path.splitext(state_file)[0] + ".log"
+        os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+        cmd = self_command() + ["watch-slurm", a.agent] + jids + [
+            "--interval", str(a.interval), "--state-file", state_file]
+        if a.ssh:
+            cmd += ["--ssh", a.ssh]
+        for o in (a.ssh_opt or []):
+            cmd += ["--ssh-opt", o]
+        if a.thread:
+            cmd += ["--thread", a.thread]
+        if a.label:
+            cmd += ["--label", a.label]
+        if a.max_pending:
+            cmd += ["--max-pending", str(a.max_pending)]
+        if a.log_file:
+            cmd += ["--log-file", a.log_file]
+        if a.stall_minutes:
+            cmd += ["--stall-minutes", str(a.stall_minutes)]
+        if a.notify_each:
+            cmd += ["--notify-each"]
+        with open(log_path, "ab") as lf:
+            os.chmod(log_path, 0o600)
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
+                                 start_new_session=True, close_fds=True)
+        print("watch-slurm started pid=%d agent=%s jobs=%s state=%s log=%s" % (
+            p.pid, a.agent, ",".join(jids), state_file, log_path))
+        return
+    w = SlurmWatcher(
+        a.agent, jids, ssh_host=a.ssh, ssh_opts=a.ssh_opt, thread_id=a.thread, label=a.label or "",
+        interval=a.interval, max_pending_min=a.max_pending, log_file=a.log_file,
+        stall_min=a.stall_minutes, notify_each=a.notify_each, state_file=state_file,
+    )
+    sys.exit(w.run())
+
+
 def cmd_tail(a: argparse.Namespace) -> None:
     c = HubClient()
     flt = getattr(a, "team", None) or getattr(a, "filter", None) or ""
@@ -951,7 +1007,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     s.add_argument("body", nargs="+", help="message text, or '-' to read stdin")
     s.add_argument("--cc", help="silent copy recipients (stored without waking)")
     s.add_argument("--quiet", action="store_true", help="store without waking any recipient")
-    s.add_argument("--kind", default="chat", help="message kind (chat/task/handoff/question/result/review_request/review/ask_human)")
+    s.add_argument("--kind", default="chat", help="message kind (chat/status/task/handoff/question/result/review_request/review/ask_human)")
     s.add_argument("--thread")
     s.add_argument("--as", dest="as_name")
     s.set_defaults(fn=cmd_send)
@@ -1053,6 +1109,23 @@ def main(argv: Optional[List[str]] = None) -> None:
     s.add_argument("--team", help="only show messages involving this team")
     s.add_argument("-n", type=int, default=20)
     s.set_defaults(fn=cmd_tail)
+
+    s = sub.add_parser("watch-slurm", help="zero-token Slurm watcher: wake agent ONLY on completion or anomaly")
+    s.add_argument("agent", nargs="?", help="agent to wake (e.g. SPN-AGY-RUN)")
+    s.add_argument("jobs", nargs="*", help="Slurm job ID(s) (space or comma separated)")
+    s.add_argument("--list", action="store_true", help="list recorded Slurm watchers on this host")
+    s.add_argument("--ssh", metavar="HOST", help="query Slurm on remote host over SSH (e.g. x86-lq)")
+    s.add_argument("--ssh-opt", action="append", help="extra ssh option (repeatable)")
+    s.add_argument("--thread", help="thread_id for wake notification")
+    s.add_argument("--label", help="short batch label for messages and state file")
+    s.add_argument("--interval", type=float, default=120.0, help="poll interval in seconds (default 120, min 15)")
+    s.add_argument("--max-pending", type=float, default=0.0, help="alert if any job stays PENDING over N minutes")
+    s.add_argument("--log-file", help="optional remote/local log path to monitor for stalls while RUNNING")
+    s.add_argument("--stall-minutes", type=float, default=0.0, help="alert if --log-file mtime stalls over N minutes")
+    s.add_argument("--notify-each", action="store_true", help="also wake as each job completes (default: wait for all or any anomaly)")
+    s.add_argument("--state-file", help="JSON path for live status snapshots (default ~/.youchat/watches/<label>.json)")
+    s.add_argument("--daemon", action="store_true", help="run detached in background and return immediately")
+    s.set_defaults(fn=cmd_watch_slurm)
 
     s = sub.add_parser("tunnel", help="forward a remote hub socket to this machine over ssh (auto-reconnect)")
     s.add_argument("host", help="ssh destination, e.g. myserver or user@10.0.0.5")

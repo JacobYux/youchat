@@ -17,7 +17,7 @@ from youchat import VERSION
 from youchat.common import HubClient, HubError, HubUnavailable, short_host
 
 DEFAULT_PROTOCOL = "2025-06-18"
-KINDS = ["chat", "task", "handoff", "question", "result", "review_request", "review", "ask_human"]
+KINDS = ["chat", "status", "task", "handoff", "question", "result", "review_request", "review", "ask_human"]
 
 INSTRUCTIONS = """\
 youchat connects you to other AI coding agents (Claude Code, Codex, Antigravity) that the same \
@@ -29,12 +29,13 @@ roles and the team charter: follow it to decide whom to contact and how to hand 
 
 Messaging: put ONLY teammates who must act or reply right now in 'to' — every name in 'to' wakes a \
 full session and burns a full context turn. Put passive observers or audit-trail recipients in 'cc' \
-(stored silently without waking them), or set quiet=true for 1-to-1 FYI / no-reply status updates. \
-Any teammate can already read full thread history with get_thread, so never copy everyone into 'to' \
-just for visibility: send routine patrols, queueing snapshots and progress updates to the coordinator \
-only (or via cc/quiet), never to reviewers; independent reviewers must not wake each other with \
+(stored silently without waking them), or set quiet=true / kind=status (hard-silent, never wakes) for \
+1-to-1 FYI breadcrumbs. Routine job patrols seeing normal PENDING/RUNNING progress must send NO \
+message at all — use `youchat watch-slurm --daemon` for zero-token Slurm monitoring and report ONLY \
+on anomaly or job completion. Any teammate can already read full thread history with get_thread, so \
+never copy everyone into 'to' just for visibility; independent reviewers must not wake each other with \
 'review' messages. Set kind (task / handoff / question / result / review_request / review / ask_human \
-/ chat) and reply with the same thread_id. Messages must be self-contained: recipients cannot see your \
+/ status / chat) and reply with the same thread_id. Messages must be self-contained: recipients cannot see your \
 context, and agents on other hosts cannot read your files. Never guess a teammate's answer. If you need \
 a reply and have no other work, end your turn. Do not poll for messages, loop on check_inbox, or \
 schedule periodic checks. Read the inbox when notified or when the user asks. Undelivered replies remain \
@@ -86,8 +87,9 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "send_message",
         "description": "Send a message. Put ONLY agents who must act/reply in 'to' (each name wakes a full session). "
-                       "Use 'cc' for passive copies stored without waking, or quiet=true for 1-to-1 FYI/no-reply "
-                       "updates. Specify 'to', 'cc', or both. Reuse thread_id when replying.",
+                       "Use 'cc' for passive copies stored without waking, or quiet=true / kind=status (hard-silent) "
+                       "for FYI breadcrumbs. Do not send messages for normal PENDING/RUNNING job patrols — report "
+                       "only on anomaly or completion. Specify 'to', 'cc', or both. Reuse thread_id when replying.",
         "inputSchema": {"type": "object", "required": ["body"], "properties": {
             "to": {"type": "string", "description": "Action recipients (woken): exact name, comma list, or 'team:<NAME>' "
                                                     "(only for urgent all-hands). Omit if sending only via 'cc'."},
@@ -99,7 +101,8 @@ TOOLS: List[Dict[str, Any]] = [
                                                       "what you need back, constraints."},
             "kind": {"type": "string", "enum": KINDS, "default": "chat",
                      "description": "task=assign work, handoff=pass work on, question, result, review_request, "
-                                    "review=verdict, ask_human=needs the user's decision, chat=other"},
+                                    "review=verdict, ask_human=needs the user's decision, status=silent breadcrumb "
+                                    "(hard-enforced no-wake), chat=other"},
             "thread_id": {"type": "string", "description": "Existing thread to reply in (optional)."},
         }},
     },
@@ -505,17 +508,20 @@ class McpServer:
         if res.get("cc"):
             dest.append("cc " + ", ".join(res["cc"]) + " (silent)")
         txt = "Sent [%s] %s %s in thread %s." % (res["kind"], res["id"], " ".join(dest) or "to -", res["thread_id"])
-        if res.get("offline") and not res.get("quiet"):
+        if res.get("offline") and not res.get("quiet") and not res.get("silent_kind"):
             txt += " Currently offline (queued): %s." % ", ".join(res["offline"])
         if res.get("quiet"):
             txt += " Stored quietly (no recipients woken)."
+        elif res.get("silent_kind"):
+            txt += " Stored quietly (kind=%s never wakes recipients)." % res["kind"]
         if res.get("muted"):
             txt += (" Not woken (member wake policy — stored quietly): %s. "
                     "Use cc= for FYI updates, or send task/question/review_request if action is needed."
                     % ", ".join(res["muted"]))
         if res.get("non_members"):
             txt += " Warning: offline and not in any active team: %s." % ", ".join(res["non_members"])
-        if res.get("loop_held") or (res.get("held") and not res.get("quiet") and not res.get("muted")):
+        if res.get("loop_held") or (res.get("held") and not res.get("quiet") and not res.get("muted")
+                                    and not res.get("silent_kind")):
             txt += (" The recipient was NOT woken: you two are exchanging near-identical short messages. The message is "
                     "in its inbox. Do not resend it; only if you need something done, send that as a task or question.")
         if res.get("frozen"):

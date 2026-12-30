@@ -102,7 +102,8 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
-MESSAGE_KINDS = ("chat", "task", "handoff", "question", "result", "review_request", "review", "ask_human")
+MESSAGE_KINDS = ("chat", "status", "task", "handoff", "question", "result", "review_request", "review", "ask_human")
+SILENT_KINDS = {"status"}  # hard-enforced non-waking breadcrumbs (stored quietly, never wakes agents)
 MEMBER_FIELDS = ("role", "host", "cli", "session_id", "cwd", "model", "effort")
 TEAM_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 WAKEABLE_CLIS = ("claude", "codex", "antigravity")
@@ -528,8 +529,10 @@ class Hub:
         else:
             thread_id = "t-" + uuid.uuid4().hex[:8]
         msg_id, now = "m-" + uuid.uuid4().hex[:10], time.time()
+        silent_kind = kind in SILENT_KINDS
         loop_held, first_held = False, False
-        if not quiet and len(to_recips) == 1 and targets == to_recips and not cc_recips and to_recips[0] != HUMAN:
+        if (not quiet and not silent_kind and len(to_recips) == 1 and targets == to_recips
+                and not cc_recips and to_recips[0] != HUMAN):
             loop_held = self._is_ack_loop(sender, to_recips[0], body, thread_id, kind, now)
             first_held = loop_held and not self.db.execute(
                 "SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.thread_id=? AND d.held=1 "
@@ -537,7 +540,7 @@ class Hub:
                 (thread_id, now - LOOP_WINDOW, sender, to_recips[0], sender, to_recips[0])).fetchone()
         woken, muted, rows = [], [], []
         for r in to_recips:
-            if quiet:
+            if quiet or (silent_kind and r != HUMAN):
                 rows.append((msg_id, r, 1, 0 if sender == "youchat" else 1))
             elif loop_held:
                 rows.append((msg_id, r, 1, 0))
@@ -560,8 +563,8 @@ class Hub:
         self.db.execute("COMMIT")
         for r in woken:
             self._notify(r)
-        tags = (["quiet"] if quiet else []) + (["held: acknowledgement loop"] if loop_held else []) + (
-            ["muted=%s" % ",".join(muted)] if muted else [])
+        tags = (["quiet"] if quiet else []) + (["silent-kind"] if silent_kind else []) + (
+            ["held: acknowledgement loop"] if loop_held else []) + (["muted=%s" % ",".join(muted)] if muted else [])
         log("msg %s [%s] %s -> %s%s (thread %s)%s" % (
             msg_id, kind, sender, ",".join(to_recips) or "-",
             (" cc=" + ",".join(cc_recips)) if cc_recips else "", thread_id,
@@ -573,7 +576,9 @@ class Hub:
                 "message with new content still wakes it." % (sender, to_recips[0], thread_id, to_recips[0]))
         return {"id": msg_id, "thread_id": thread_id, "recipients": to_recips, "cc": cc_recips, "woken": woken,
                 "muted": muted, "non_members": non_members, "kind": kind, "quiet": bool(quiet),
-                "held": bool(loop_held or (bool(quiet) and sender != "youchat")), "loop_held": bool(loop_held),
+                "silent_kind": bool(silent_kind),
+                "held": bool(loop_held or (bool(quiet) and sender != "youchat") or (silent_kind and bool(to_recips) and not woken)),
+                "loop_held": bool(loop_held),
                 "frozen": (self.frozen or {}).get("reason", ""),
                 "offline": [r for r in to_recips if r not in self.online]}
 
