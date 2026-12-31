@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from youchat import VERSION
 from youchat.common import HubClient, HubError, HubUnavailable, short_host
+from youchat.protocol import COMMON_PROTOCOL, WAKE_REMINDER
 
 DEFAULT_PROTOCOL = "2025-06-18"
 KINDS = ["chat", "status", "task", "handoff", "question", "result", "review_request", "review", "ask_human"]
@@ -27,21 +28,12 @@ Identity: every session has an exclusive name (e.g. APP-DEV-CLD-1). If the user 
 or team, call join_team (or register) FIRST. Your team briefing tells you your role, your teammates' \
 roles and the team charter: follow it to decide whom to contact and how to hand work over.
 
-Messaging: put ONLY teammates who must act or reply right now in 'to' — every name in 'to' wakes a \
-full session and burns a full context turn. Put passive observers or audit-trail recipients in 'cc' \
-(stored silently without waking them), or set quiet=true / kind=status (hard-silent, never wakes) for \
-1-to-1 FYI breadcrumbs. Routine job patrols seeing normal PENDING/RUNNING progress must send NO \
-message at all — use `youchat watch-slurm --daemon` for zero-token Slurm monitoring and report ONLY \
-on anomaly or job completion. Any teammate can already read full thread history with get_thread, so \
-never copy everyone into 'to' just for visibility; independent reviewers must not wake each other with \
-'review' messages. Set kind (task / handoff / question / result / review_request / review / ask_human \
-/ status / chat) and reply with the same thread_id. Messages must be self-contained: recipients cannot see your \
-context, and agents on other hosts cannot read your files. Never guess a teammate's answer. If you need \
-a reply and have no other work, end your turn. Do not poll for messages, loop on check_inbox, or \
-schedule periodic checks. Read the inbox when notified or when the user asks. Undelivered replies remain \
-queued for the next session. Never acknowledge an acknowledgement: if a message only confirms, thanks or \
-repeats a known status, do not reply; end your turn. Reply only with new information, a decision, a \
-question or a result someone is waiting for.
+""" + COMMON_PROTOCOL + """
+
+Self-contained messages & idle turns: recipients cannot see your context, and agents on other hosts \
+cannot read your files. Never guess a teammate's answer. Do not poll for messages, loop on check_inbox, \
+or schedule periodic checks. Read the inbox when notified or when the user asks. Undelivered replies \
+remain queued for the next session.
 
 Forming a team (when the user asks you to coordinate): discuss goal and roles with the user, propose \
 team name, charter and member list (name, role, cli, host, session to resume or new, model, effort, \
@@ -191,6 +183,8 @@ TOOLS: List[Dict[str, Any]] = [
                            "description": "Only wake this member for these kinds (other kinds stored quietly; human always wakes). Pass [] to clear."},
             "mute_kinds": {"type": "array", "items": {"type": "string", "enum": KINDS},
                            "description": "Never wake this member for these kinds (stored quietly; human always wakes). Pass [] to clear."},
+            "min_wake_interval": {"type": "number", "minimum": 0, "maximum": 86400,
+                                  "description": "Batch window in seconds between non-urgent wakes (e.g. 1800 for RECORD; human/question/ask_human/watch-slurm wake immediately). Pass 0 to clear."},
         }},
     },
     {
@@ -247,8 +241,7 @@ def fmt_inbox(res: Dict[str, Any], empty: str) -> str:
     if res.get("remaining"):
         parts.append("(%d more unread; call check_inbox again)" % res["remaining"])
     if msgs:
-        parts.append("If a message needs an answer, use send_message(to=<sender>, thread_id=<thread>, kind=..., body=...). "
-                     "Use cc= for passive observers. Do not reply to one that only acknowledges or repeats a known status; end your turn.")
+        parts.append("Do not reply to pure acknowledgements. 守则提醒：" + WAKE_REMINDER)
     return "\n\n".join(parts)
 
 
@@ -278,14 +271,14 @@ def fmt_team(t: Dict[str, Any], me: Optional[str] = None) -> str:
             pol.append("wake_kinds=" + ",".join(opts["wake_kinds"]))
         if opts.get("mute_kinds"):
             pol.append("mute_kinds=" + ",".join(opts["mute_kinds"]))
+        if opts.get("min_wake_interval"):
+            pol.append("min_wake_interval=%ds" % int(opts["min_wake_interval"]))
         extra = (", " + ", ".join(pol)) if pol else ""
         lines.append("- %s%s [%s, %s%s]: %s" % (m["agent"], " (you)" if m["agent"] == me else "", where,
                                                 "online" if m["online"] else "offline", extra, m["role"] or "(no role)"))
     if t.get("charter"):
         lines.append("Charter:\n" + t["charter"].strip())
-    lines.append("Protocol: put ONLY teammates who must act/reply in to= (each name wakes a full session); "
-                 "put passive observers in cc= (silent, no wake) or set quiet=true for FYI updates; "
-                 "set kind; reply in the same thread_id; use ask_human for decisions that belong to the user.")
+    lines.append(COMMON_PROTOCOL)
     return "\n".join(lines)
 
 
@@ -358,14 +351,18 @@ class McpServer:
                 continue
             if msgs and max(int(m["seq"]) for m in msgs) < last_seq:
                 last_seq = 0
+            if msgs:
+                try:
+                    watcher.call("record_wake", {"agent": name, "source": "channel", "msg_count": len(msgs)}, timeout=5)
+                except HubError:
+                    pass
             for m in msgs:
                 last_seq = max(last_seq, int(m["seq"]))
                 body = m["body"] if len(m["body"]) <= 8000 else m["body"][:8000] + "\n…(truncated; see check_inbox)"
                 self.send({"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": {
                     "content": "[%s] from %s (thread %s, message %s):\n%s\n\n— youchat: call check_inbox to mark it "
-                               "read, then act on it according to your role; if it needs an answer, reply with "
-                               "send_message using the same thread_id. Do not reply to a mere acknowledgement."
-                               % (m.get("kind") or "chat", m["sender"], m["thread_id"], m["id"], body),
+                               "read, then act on it. %s"
+                               % (m.get("kind") or "chat", m["sender"], m["thread_id"], m["id"], body, WAKE_REMINDER),
                     "meta": {"sender": m["sender"], "kind": m.get("kind") or "chat", "thread_id": m["thread_id"],
                              "message_id": m["id"]},
                 }})
@@ -518,6 +515,12 @@ class McpServer:
             txt += (" Not woken (member wake policy — stored quietly): %s. "
                     "Use cc= for FYI updates, or send task/question/review_request if action is needed."
                     % ", ".join(res["muted"]))
+        if res.get("deferred"):
+            parts_d = ["%s until %s" % (k, fmt_time(v)) for k, v in res["deferred"].items()]
+            txt += " Wake deferred (batch window): %s." % ", ".join(parts_d)
+        if res.get("review_burst"):
+            txt += (" Note: %d review_requests sent in this thread within 15 min — consider batching "
+                    "related read-only checks into one stage review." % res["review_burst"])
         if res.get("non_members"):
             txt += " Warning: offline and not in any active team: %s." % ", ".join(res["non_members"])
         if res.get("loop_held") or (res.get("held") and not res.get("quiet") and not res.get("muted")
@@ -577,11 +580,13 @@ class McpServer:
                         host: Optional[str] = None, session_id: Optional[str] = None, cwd: Optional[str] = None,
                         model: Optional[str] = None, effort: Optional[str] = None, ultra: Optional[bool] = None,
                         boost: Optional[bool] = None, permission_mode: Optional[str] = None,
-                        wake_kinds: Optional[List[str]] = None, mute_kinds: Optional[List[str]] = None) -> str:
+                        wake_kinds: Optional[List[str]] = None, mute_kinds: Optional[List[str]] = None,
+                        min_wake_interval: Optional[float] = None) -> str:
         me = self.ensure_registered()
         options: Dict[str, Any] = {k: v for k, v in (
             ("ultra", ultra), ("boost", boost), ("permission_mode", permission_mode),
-            ("wake_kinds", wake_kinds), ("mute_kinds", mute_kinds)) if v is not None}
+            ("wake_kinds", wake_kinds), ("mute_kinds", mute_kinds),
+            ("min_wake_interval", min_wake_interval)) if v is not None}
         if (session_id or "").lower() == "new":
             session_id = ""
             options["create"] = True

@@ -192,7 +192,7 @@ class SlurmWatcher:
     def __init__(
         self, agent: str, job_ids: Sequence[str], ssh_host: Optional[str] = None,
         ssh_opts: Optional[Sequence[str]] = None, thread_id: Optional[str] = None,
-        label: str = "", interval: float = 120.0, max_pending_min: float = 0.0,
+        label: str = "", interval: float = 60.0, max_pending_min: float = 0.0,
         log_file: Optional[str] = None, stall_min: float = 0.0, notify_each: bool = False,
         state_file: Optional[str] = None,
         probe_fn: Optional[Callable[..., Tuple[Dict[str, Dict[str, str]], Optional[float]]]] = None,
@@ -369,6 +369,23 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def find_overlapping_watchers(agent: str, job_ids: Sequence[str],
+                              ssh_host: Optional[str] = None) -> List[Dict[str, Any]]:
+    want = set(job_ids)
+    host = ssh_host or ""
+    hits: List[Dict[str, Any]] = []
+    for item in list_watchers():
+        if not item.get("alive"):
+            continue
+        if item.get("agent") != agent or (item.get("ssh_host") or "") != host:
+            continue
+        overlap = sorted(want & set(item.get("job_ids") or []))
+        if overlap:
+            hits.append({"pid": item.get("pid"), "label": item.get("label") or "",
+                         "overlap": overlap, "file": item.get("file") or ""})
+    return hits
 
 
 def list_watchers() -> List[Dict[str, Any]]:

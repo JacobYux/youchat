@@ -14,6 +14,7 @@ from typing import List, Optional, Set
 from youchat import VERSION
 from youchat.common import HubClient, HubError, ensure_private_dir, home_dir, short_host, sock_path
 from youchat.mcp_server import fmt_inbox, fmt_msg, fmt_review_status, fmt_time
+from youchat.protocol import WAKE_REMINDER
 
 
 def _client(as_name: Optional[str]) -> HubClient:
@@ -163,7 +164,20 @@ def cmd_sessions(a: argparse.Namespace) -> None:
 
 
 def cmd_wakes(a: argparse.Namespace) -> None:
-    for w in HubClient().call("wakes", {"limit": a.n}):
+    c = HubClient()
+    if getattr(a, "summary", False):
+        s = c.call("wake_summary", {"hours": getattr(a, "hours", 1.0)})
+        print("Real wakes in last %.2fh: total=%d  by_source=%s" % (s["hours"], s["total_wakes"], s["by_source"]))
+        if s["by_team"]:
+            print("By team: " + ", ".join("%s=%d" % kv for kv in s["by_team"].items()))
+        for row in s["by_agent"]:
+            deliv = (s.get("waking_deliveries") or {}).get(row["agent"], 0)
+            print("  %-22s %-10s wakes=%-4d msgs=%-4d waking_deliveries=%d" % (
+                row["agent"], row["team"] or "-", row["wakes"], row["msgs"], deliv))
+        if not s["by_agent"]:
+            print("  (no real wakes recorded in window)")
+        return
+    for w in c.call("wakes", {"limit": a.n}):
         dur = ("%.0fs" % (w["finished_at"] - w["started_at"])) if w["finished_at"] else "running"
         print("#%-4d %s  %-18s %-6s on %-22s exit=%-4s %-8s %s" % (
             w["id"], fmt_time(w["started_at"]), w["agent"], w["team"], w["host"],
@@ -228,13 +242,65 @@ def hook_agy_stop() -> None:
             print(json.dumps(allow))
             return
         _hook_state({agent: max(int(m["seq"]) for m in msgs)})
+        try:
+            c.call("record_wake", {"agent": agent, "source": "agy_stop", "msg_count": len(msgs)}, timeout=5)
+        except HubError:
+            pass
         summary = "; ".join("[%s] from %s (thread %s)" % (m.get("kind") or "chat", m["sender"], m["thread_id"])
                             for m in msgs[:5])
         print(json.dumps({"decision": "continue", "reason":
-            "[youchat] %s has %d new message(s): %s. Call check_inbox now, handle them according to your role "
-            "and the team charter (reply with send_message, same thread_id), then finish normally."
-            % (agent, len(msgs), summary)}, ensure_ascii=False))
+            "[youchat] %s has %d new message(s): %s. Call check_inbox now. %s"
+            % (agent, len(msgs), summary, WAKE_REMINDER)}, ensure_ascii=False))
     except Exception as e:  # noqa: BLE001 - a hook must never break the user's session
+        print("youchat hook: %s" % e, file=sys.stderr)
+        print(json.dumps(allow))
+
+
+def hook_agy_pre_schedule() -> None:
+    """Antigravity PreToolUse hook for `schedule`: hard-deny LLM schedule timers inside active
+    youchat team sessions while allowing non-team independent sessions."""
+    allow = {"decision": "allow"}
+    try:
+        payload = json.load(sys.stdin)
+        tool_name = ((payload.get("toolCall") or {}).get("name") or "").lower()
+        if tool_name and tool_name != "schedule":
+            print(json.dumps(allow))
+            return
+        cid = payload.get("conversationId") or ""
+        c = HubClient()
+        try:
+            who = c.call("whois_session", {"session_ids": [cid]}, timeout=3) if cid else {}
+            agent = who.get("agent") or os.environ.get("YOUCHAT_NAME") or ""
+            team = who.get("team") or ""
+            active = bool(team) and who.get("team_status", "active") == "active"
+            if not active and agent:
+                for t in c.call("teams", timeout=3):
+                    if t.get("status") == "active" and any(m.get("agent") == agent for m in t.get("members") or []):
+                        team, active = t["name"], True
+                        break
+        finally:
+            c.close()
+        if not active:
+            print(json.dumps(allow))
+            return
+        is_vi = "vi-nx" in sock_path()
+        cmd_hint = (
+            "~/.local/share/youchat/vi-nx/yc-vi watch-slurm %s <JOB_IDS> --thread <THREAD> --label <LABEL> --daemon"
+            % (agent or "<SELF>")
+            if is_vi else
+            "youchat watch-slurm %s <JOB_IDS> --ssh x86-lq --thread <THREAD> --label <LABEL> --daemon"
+            % (agent or "<SELF>")
+        )
+        print(json.dumps({
+            "decision": "deny",
+            "reason": (
+                "[youchat] 小组会话（%s / %s）禁止使用 LLM schedule 定时器轮询。"
+                "长作业请改用零 token 后台监控：%s（默认 60s 轮询，短作业可加 --interval 20；"
+                "预计 <60s 的短作业也可在本回合带有限超时等待回收，超时再转 watch-slurm）。"
+                % (agent or "team-member", team, cmd_hint)
+            ),
+        }, ensure_ascii=False))
+    except Exception as e:  # noqa: BLE001 - fail-open on hub outage
         print("youchat hook: %s" % e, file=sys.stderr)
         print(json.dumps(allow))
 
@@ -242,6 +308,8 @@ def hook_agy_stop() -> None:
 def cmd_hook(a: argparse.Namespace) -> None:
     if a.name == "agy-stop":
         hook_agy_stop()
+    elif a.name == "agy-pre-schedule":
+        hook_agy_pre_schedule()
     elif a.name == "install-agy":
         path = os.path.expanduser("~/.gemini/config/hooks.json")
         try:
@@ -249,13 +317,17 @@ def cmd_hook(a: argparse.Namespace) -> None:
                 cfg = json.load(f)
         except (OSError, ValueError):
             cfg = {}
+        base = self_command()
         cfg["youchat-inbox"] = {"Stop": [{"type": "command", "timeout": 60,
-                                         "command": " ".join(shlex.quote(x) for x in self_command() +
-                                                             ["hook", "agy-stop"])}]}
+                                         "command": " ".join(shlex.quote(x) for x in base + ["hook", "agy-stop"])}]}
+        cfg["youchat-no-schedule"] = {"PreToolUse": [{"matcher": "schedule", "hooks": [{
+            "type": "command", "timeout": 10,
+            "command": " ".join(shlex.quote(x) for x in base + ["hook", "agy-pre-schedule"]),
+        }]}]}
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
             json.dump(cfg, f, indent=2)
-        print("installed Antigravity Stop hook 'youchat-inbox' in %s (applies to newly started sessions)" % path)
+        print("installed Antigravity hooks (youchat-inbox + youchat-no-schedule) in %s (applies to newly started sessions)" % path)
 
 
 def _quote_cwd(cwd: str) -> str:
@@ -827,7 +899,8 @@ def cmd_service(a: argparse.Namespace) -> None:
 
 
 def cmd_watch_slurm(a: argparse.Namespace) -> None:
-    from youchat.watch_slurm import SlurmWatcher, default_state_path, list_watchers, parse_job_ids
+    from youchat.watch_slurm import (SlurmWatcher, default_state_path, find_overlapping_watchers,
+                                     list_watchers, parse_job_ids)
     if a.list:
         rows = list_watchers()
         if not rows:
@@ -843,6 +916,10 @@ def cmd_watch_slurm(a: argparse.Namespace) -> None:
         jids = parse_job_ids(a.jobs)
     except ValueError as e:
         raise SystemExit("youchat watch-slurm: %s" % e)
+    for ov in find_overlapping_watchers(a.agent, jids, ssh_host=a.ssh):
+        print("watch-slurm warning: job(s) %s already watched by live pid=%s (%s); "
+              "consider using --notify-each on one watcher instead of overlapping watchers."
+              % (",".join(ov["overlap"]), ov["pid"], ov["label"] or ov["file"]), file=sys.stderr)
     state_file = os.path.expanduser(a.state_file) if a.state_file else default_state_path(a.label or "", jids)
     if a.daemon:
         log_path = os.path.splitext(state_file)[0] + ".log"
@@ -1057,8 +1134,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     s.add_argument("--cli", choices=["claude", "codex", "antigravity"])
     s.set_defaults(fn=cmd_sessions)
 
-    s = sub.add_parser("wakes", help="recent background wakes")
+    s = sub.add_parser("wakes", help="recent background wakes (or --summary for all real wakes)")
     s.add_argument("-n", type=int, default=20)
+    s.add_argument("--summary", action="store_true", help="summarize real wakes across pty/agy_stop/channel/runner")
+    s.add_argument("--hours", type=float, default=1.0, help="window in hours for --summary (default 1.0)")
     s.set_defaults(fn=cmd_wakes)
 
     s = sub.add_parser("wake-reset", help="re-enable auto-wake for an agent suspended for making no progress")
@@ -1083,8 +1162,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                        help="terminal app (default: iTerm2 for groups, or $YOUCHAT_TERMINAL)")
         s.set_defaults(fn=cmd_open)
 
-    s = sub.add_parser("hook", help="agent hooks: 'agy-stop' (run by Antigravity), 'install-agy' (register it)")
-    s.add_argument("name", choices=["agy-stop", "install-agy"])
+    s = sub.add_parser("hook", help="agent hooks: 'agy-stop', 'agy-pre-schedule', 'install-agy'")
+    s.add_argument("name", choices=["agy-stop", "agy-pre-schedule", "install-agy"])
     s.set_defaults(fn=cmd_hook)
 
     for name, hlp in (("pause", "stop all background wakes of a team"), ("resume", "resume a paused team")):
@@ -1118,7 +1197,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     s.add_argument("--ssh-opt", action="append", help="extra ssh option (repeatable)")
     s.add_argument("--thread", help="thread_id for wake notification")
     s.add_argument("--label", help="short batch label for messages and state file")
-    s.add_argument("--interval", type=float, default=120.0, help="poll interval in seconds (default 120, min 15)")
+    s.add_argument("--interval", type=float, default=60.0, help="poll interval in seconds (default 60, min 15)")
     s.add_argument("--max-pending", type=float, default=0.0, help="alert if any job stays PENDING over N minutes")
     s.add_argument("--log-file", help="optional remote/local log path to monitor for stalls while RUNNING")
     s.add_argument("--stall-minutes", type=float, default=0.0, help="alert if --log-file mtime stalls over N minutes")

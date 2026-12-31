@@ -22,6 +22,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Set
 
 from youchat.common import ensure_home, ensure_sock_dir, home_dir, sock_path
+from youchat.protocol import WAKE_REMINDER
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_.@:+-]{1,64}$")
 AUTO_NAME_RE = re.compile(r"^[a-z]+@[A-Za-z0-9_.-]+-[0-9a-f]{4}$")
@@ -56,6 +57,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     read_at    REAL,
     held       INTEGER NOT NULL DEFAULT 0,  -- 1 = stored without waking (cc, quiet, wake policy, or loop guard)
     cc         INTEGER NOT NULL DEFAULT 0,  -- 1 = silent copy / FYI (digest in check_inbox unless include_cc=true)
+    wake_after REAL NOT NULL DEFAULT 0,     -- epoch timestamp before which wake is deferred (min_wake_interval)
     PRIMARY KEY (message_id, recipient)
 );
 CREATE INDEX IF NOT EXISTS deliveries_unread ON deliveries(recipient, read_at);
@@ -96,6 +98,16 @@ CREATE TABLE IF NOT EXISTS wakes (
     note        TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS wakes_team ON wakes(team, started_at);
+CREATE TABLE IF NOT EXISTS wake_events (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        REAL NOT NULL,
+    agent     TEXT NOT NULL,
+    team      TEXT NOT NULL DEFAULT '',
+    source    TEXT NOT NULL,   -- pty | agy_stop | channel | runner
+    msg_count INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS wake_events_ts ON wake_events(ts);
+CREATE INDEX IF NOT EXISTS wake_events_team ON wake_events(team, ts);
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -109,6 +121,12 @@ TEAM_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 WAKEABLE_CLIS = ("claude", "codex", "antigravity")
 WAKE_COOLDOWN = float(os.environ.get("YOUCHAT_WAKE_COOLDOWN", "20"))       # s between wakes of one agent
 WAKE_BUDGET = int(os.environ.get("YOUCHAT_WAKE_BUDGET", "30"))             # wakes per team per hour
+WAKE_ALERT_TEAM = int(os.environ.get("YOUCHAT_WAKE_ALERT_TEAM", "60"))     # real wakes/team/hr alert threshold (0=off)
+WAKE_ALERT_AGENT = int(os.environ.get("YOUCHAT_WAKE_ALERT_AGENT", "25"))   # real wakes/agent/hr alert threshold (0=off)
+WAKE_ALERT_COOLDOWN = float(os.environ.get("YOUCHAT_WAKE_ALERT_COOLDOWN", "3600"))
+IMMEDIATE_KINDS = {"ask_human", "question"}
+REVIEW_BURST_COUNT = 3
+REVIEW_BURST_WINDOW = 900.0
 WAKE_LEASE = float(os.environ.get("YOUCHAT_WAKE_LEASE", str(3 * 3600)))   # max runtime of one wake
 NOPROGRESS_LIMIT = 3                                                       # wakes that read nothing
 # A wake that finds the session open in a window youchat cannot deliver to ("busy") is retried after 1, 2, 4,
@@ -141,6 +159,8 @@ def _migrate(db: sqlite3.Connection) -> None:
         db.execute("ALTER TABLE deliveries ADD COLUMN held INTEGER NOT NULL DEFAULT 0")
     if "cc" not in cols:
         db.execute("ALTER TABLE deliveries ADD COLUMN cc INTEGER NOT NULL DEFAULT 0")
+    if "wake_after" not in cols:
+        db.execute("ALTER TABLE deliveries ADD COLUMN wake_after REAL NOT NULL DEFAULT 0")
 
 
 def log(*a: Any) -> None:
@@ -207,6 +227,11 @@ class Hub:
         self.busy_streak: Dict[str, int] = {}        # agent -> consecutive wakes that found its session busy
         self.human_cursor: Dict[str, int] = {}       # runner name -> last message seq notified
         self.next_due = float("inf")                  # earliest time a cooling-down agent becomes wakeable
+        self.last_real_wake: Dict[str, float] = {
+            r[0]: float(r[1]) for r in self.db.execute("SELECT agent, MAX(ts) FROM wake_events GROUP BY agent")
+        }
+        self.alert_sent: Dict[Any, float] = {}        # (scope, name) -> last high-rate alert timestamp
+        self._defer_timers: Dict[str, Any] = {}       # agent -> asyncio.TimerHandle for wake_after
 
     # -- connection loop -----------------------------------------------------------
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -284,12 +309,45 @@ class Hub:
             raise ValueError("not registered: call hello first")
         return conn.name
 
-    def _unread_count(self, name: str, held: bool = True) -> int:
-        """Unread messages of `name`; held=False leaves out silent CC, muted, and loop-held rows."""
-        row = self.db.execute(
-            "SELECT COUNT(*) FROM deliveries WHERE recipient=? AND read_at IS NULL AND (? OR held=0)",
-            (name, int(held))).fetchone()
+    def _unread_count(self, name: str, held: bool = True, now: Optional[float] = None) -> int:
+        """Unread messages of `name`; held=False leaves out silent CC, muted, loop-held, and deferred rows."""
+        if held:
+            row = self.db.execute(
+                "SELECT COUNT(*) FROM deliveries WHERE recipient=? AND read_at IS NULL", (name,)).fetchone()
+        else:
+            t = time.time() if now is None else now
+            row = self.db.execute(
+                "SELECT COUNT(*) FROM deliveries WHERE recipient=? AND read_at IS NULL AND held=0 AND wake_after<=?",
+                (name, t)).fetchone()
         return int(row[0])
+
+    def _earliest_wake_after(self, name: str, now: float) -> Optional[float]:
+        row = self.db.execute(
+            "SELECT MIN(wake_after) FROM deliveries WHERE recipient=? AND read_at IS NULL AND held=0 AND wake_after>?",
+            (name, now)).fetchone()
+        return float(row[0]) if (row and row[0] is not None) else None
+
+    def _schedule_deferred_notify(self, name: str, when: float) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        old = self._defer_timers.get(name)
+        if old is not None and not old.cancelled():
+            old.cancel()
+        delay = max(0.05, when - time.time() + 0.05)
+        self._defer_timers[name] = loop.call_later(delay, self._notify, name)
+
+    def _member_min_wake_interval(self, agent: str) -> float:
+        rows = self.db.execute(
+            "SELECT m.options FROM members m JOIN teams t ON t.name=m.team WHERE m.agent=? AND t.status='active'",
+            (agent,)).fetchall()
+        best = 0.0
+        for r in rows:
+            val = json.loads(r["options"] or "{}").get("min_wake_interval")
+            if val:
+                best = max(best, float(val))
+        return best
 
     def _cc_unread_count(self, name: str) -> int:
         row = self.db.execute(
@@ -538,19 +596,28 @@ class Hub:
                 "SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.thread_id=? AND d.held=1 "
                 "AND m.created_at>? AND m.sender IN (?,?) AND d.recipient IN (?,?) LIMIT 1",
                 (thread_id, now - LOOP_WINDOW, sender, to_recips[0], sender, to_recips[0])).fetchone()
-        woken, muted, rows = [], [], []
+        is_human = (sender == HUMAN) or bool(
+            self.db.execute("SELECT 1 FROM agents WHERE name=? AND kind='human'", (sender,)).fetchone())
+        woken, muted, deferred, rows = [], [], {}, []
         for r in to_recips:
             if quiet or (silent_kind and r != HUMAN):
-                rows.append((msg_id, r, 1, 0 if sender == "youchat" else 1))
+                rows.append((msg_id, r, 1, 0 if sender == "youchat" else 1, 0.0))
             elif loop_held:
-                rows.append((msg_id, r, 1, 0))
+                rows.append((msg_id, r, 1, 0, 0.0))
             elif self._wake_policy_holds(sender, r, kind):
                 muted.append(r)
-                rows.append((msg_id, r, 1, 1))
+                rows.append((msg_id, r, 1, 1, 0.0))
             else:
-                woken.append(r)
-                rows.append((msg_id, r, 0, 0))
-        rows.extend((msg_id, r, 1, 1) for r in cc_recips)
+                iv = 0.0 if (r == HUMAN or sender in ("youchat", "watch-slurm") or is_human
+                             or kind in IMMEDIATE_KINDS) else self._member_min_wake_interval(r)
+                due = (self.last_real_wake.get(r, 0.0) + iv) if iv > 0 else 0.0
+                if due > now:
+                    deferred[r] = due
+                    rows.append((msg_id, r, 0, 0, due))
+                else:
+                    woken.append(r)
+                    rows.append((msg_id, r, 0, 0, 0.0))
+        rows.extend((msg_id, r, 1, 1, 0.0) for r in cc_recips)
         has_teams = sender != "youchat" and bool(self.db.execute("SELECT 1 FROM teams LIMIT 1").fetchone())
         non_members = [r for r in to_recips + cc_recips if has_teams and r != HUMAN and r not in self.online
                        and not self.db.execute("SELECT 1 FROM members WHERE agent=?", (r,)).fetchone()]
@@ -559,12 +626,23 @@ class Hub:
             "INSERT INTO messages(id, thread_id, sender, recipient, cc, body, hop, created_at, kind) "
             "VALUES(?,?,?,?,?,?,?,?,?)",
             (msg_id, thread_id, sender, ",".join(targets), ",".join(cc_targets), body, hop, now, kind))
-        self.db.executemany("INSERT INTO deliveries(message_id, recipient, held, cc) VALUES(?,?,?,?)", rows)
+        self.db.executemany("INSERT INTO deliveries(message_id, recipient, held, cc, wake_after) VALUES(?,?,?,?,?)", rows)
         self.db.execute("COMMIT")
         for r in woken:
             self._notify(r)
+        for r, due in deferred.items():
+            self._schedule_deferred_notify(r, due)
+        review_burst = 0
+        if kind == "review_request" and not quiet:
+            cnt = int(self.db.execute(
+                "SELECT COUNT(*) FROM messages WHERE sender=? AND thread_id=? AND kind='review_request' "
+                "AND created_at>?", (sender, thread_id, now - REVIEW_BURST_WINDOW)).fetchone()[0])
+            if cnt >= REVIEW_BURST_COUNT:
+                review_burst = cnt
         tags = (["quiet"] if quiet else []) + (["silent-kind"] if silent_kind else []) + (
-            ["held: acknowledgement loop"] if loop_held else []) + (["muted=%s" % ",".join(muted)] if muted else [])
+            ["held: acknowledgement loop"] if loop_held else []) + (
+            ["muted=%s" % ",".join(muted)] if muted else []) + (
+            ["deferred=%s" % ",".join(deferred)] if deferred else [])
         log("msg %s [%s] %s -> %s%s (thread %s)%s" % (
             msg_id, kind, sender, ",".join(to_recips) or "-",
             (" cc=" + ",".join(cc_recips)) if cc_recips else "", thread_id,
@@ -575,8 +653,8 @@ class Hub:
                 "waking %s for them. Nothing is lost: the messages stay in its inbox, and a task, a question or a "
                 "message with new content still wakes it." % (sender, to_recips[0], thread_id, to_recips[0]))
         return {"id": msg_id, "thread_id": thread_id, "recipients": to_recips, "cc": cc_recips, "woken": woken,
-                "muted": muted, "non_members": non_members, "kind": kind, "quiet": bool(quiet),
-                "silent_kind": bool(silent_kind),
+                "muted": muted, "deferred": deferred, "non_members": non_members, "kind": kind, "quiet": bool(quiet),
+                "silent_kind": bool(silent_kind), "review_burst": review_burst,
                 "held": bool(loop_held or (bool(quiet) and sender != "youchat") or (silent_kind and bool(to_recips) and not woken)),
                 "loop_held": bool(loop_held),
                 "frozen": (self.frozen or {}).get("reason", ""),
@@ -698,6 +776,18 @@ class Hub:
             if bad:
                 raise ValueError("invalid %s: %s (allowed: %s)" % (key, ", ".join(bad), ", ".join(MESSAGE_KINDS)))
             out[key] = cleaned or None
+        if "min_wake_interval" in out:
+            val = out["min_wake_interval"]
+            if val is None or val == "" or val == 0 or val == 0.0:
+                out["min_wake_interval"] = None
+            else:
+                try:
+                    num = float(val)
+                except (TypeError, ValueError):
+                    raise ValueError("min_wake_interval must be a number of seconds")
+                if num < 0 or num > 86400:
+                    raise ValueError("min_wake_interval must be between 0 and 86400 seconds")
+                out["min_wake_interval"] = num or None
         return out
 
     def op_team_add(self, conn: Conn, team: str, agent: str, options: Optional[Dict[str, Any]] = None,
@@ -722,7 +812,7 @@ class Hub:
             if options is not None:
                 merged = json.loads(existing["options"] or "{}")
                 for k, v in options.items():
-                    if k in ("wake_kinds", "mute_kinds") and v is None:
+                    if k in ("wake_kinds", "mute_kinds", "min_wake_interval") and v is None:
                         merged.pop(k, None)
                     else:
                         merged[k] = v
@@ -735,7 +825,8 @@ class Hub:
             vals = {k: str(fields.get(k) or dfl.get(k) or "") for k in MEMBER_FIELDS}
             opts = dict(dfl.get("options") or {})
             if options:
-                opts.update({k: v for k, v in options.items() if not (k in ("wake_kinds", "mute_kinds") and v is None)})
+                opts.update({k: v for k, v in options.items()
+                             if not (k in ("wake_kinds", "mute_kinds", "min_wake_interval") and v is None)})
             self.db.execute(
                 "INSERT INTO members(team, agent, %s, options, joined_at) VALUES(?,?,%s,?,?)"
                 % (", ".join(MEMBER_FIELDS), ",".join("?" * len(MEMBER_FIELDS))),
@@ -783,10 +874,11 @@ class Hub:
     def op_whois_session(self, conn: Conn, session_ids: List[str]) -> Dict[str, Any]:
         """Which member name owns one of these session ids? (zero-config identity binding)"""
         for sid in session_ids or []:
-            row = self.db.execute("SELECT agent, team FROM members WHERE session_id=? ORDER BY joined_at LIMIT 1",
-                                  (sid,)).fetchone()
+            row = self.db.execute(
+                "SELECT m.agent, m.team, t.status FROM members m JOIN teams t ON t.name=m.team "
+                "WHERE m.session_id=? ORDER BY m.joined_at LIMIT 1", (sid,)).fetchone()
             if row:
-                return {"agent": row[0], "team": row[1], "session_id": sid}
+                return {"agent": row[0], "team": row[1], "team_status": row[2], "session_id": sid}
             if sid in self.session_owner:
                 return {"agent": self.session_owner[sid], "team": "", "session_id": sid}
         return {"agent": None}
@@ -826,7 +918,7 @@ class Hub:
     def _oldest_unread_age(self, agent: str, now: float) -> float:
         row = self.db.execute(
             "SELECT MIN(m.created_at) FROM deliveries d JOIN messages m ON m.id = d.message_id "
-            "WHERE d.recipient=? AND d.held=0 AND d.read_at IS NULL", (agent,)
+            "WHERE d.recipient=? AND d.held=0 AND d.wake_after<=? AND d.read_at IS NULL", (agent, now)
         ).fetchone()
         return (now - float(row[0])) if (row and row[0] is not None) else 0.0
 
@@ -860,14 +952,18 @@ class Hub:
                 continue
             if self.noprogress.get(a, 0) >= NOPROGRESS_LIMIT:
                 continue
-            unread = self._unread_count(a, held=False)
+            unread = self._unread_count(a, held=False, now=now)
             if unread == 0:
-                self.busy_streak.pop(a, None)  # caught up: the next message starts a fresh back-off
+                earliest = self._earliest_wake_after(a, now)
+                if earliest is not None:
+                    self.next_due = min(self.next_due, earliest)
+                else:
+                    self.busy_streak.pop(a, None)  # caught up: the next message starts a fresh back-off
                 continue
             if not self.db.execute(
-                "SELECT 1 FROM deliveries d WHERE d.recipient=? AND d.held=0 AND d.read_at IS NULL "
+                "SELECT 1 FROM deliveries d WHERE d.recipient=? AND d.held=0 AND d.wake_after<=? AND d.read_at IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM pty_notices p WHERE p.recipient=d.recipient "
-                "AND p.message_id=d.message_id) LIMIT 1", (a,)).fetchone():
+                "AND p.message_id=d.message_id) LIMIT 1", (a, now)).fetchone():
                 continue
             if a in self.online or self._is_watched(a, now):
                 age = self._oldest_unread_age(a, now)
@@ -906,7 +1002,7 @@ class Hub:
             "- 需要别人接手或汇报：send_message 发给对应组员（kind 选 task / handoff / result / review_request / "
             "review / question），回复时沿用原 thread_id；",
             "- 需要用户拍板的事：send_message(to=\"human\", kind=\"ask_human\")，然后结束本轮；",
-            "- 只是确认、收到或没有新信息的消息：不要回复，直接结束本轮；",
+            "- 守则：%s" % WAKE_REMINDER,
             "- 处理完当前消息就结束本轮，不要空等——之后有新消息时你会被自动唤醒。",
         ]
         return "\n".join(lines)
@@ -942,6 +1038,7 @@ class Hub:
         for m in cands[:max(1, int(max_jobs))]:
             wid = self.db.execute("INSERT INTO wakes(agent, team, host, started_at) VALUES(?,?,?,?)",
                                   (m["agent"], m["team"], host, now)).lastrowid
+            self._record_wake(m["agent"], "runner", msg_count=m["unread"], team=m["team"])
             self.leases[m["agent"]] = {"expires": now + WAKE_LEASE, "wake_id": wid, "unread": m["unread"],
                                        "runner": runner}
             log("wake %d: %s (%s, %d unread) via %s" % (wid, m["agent"], m["cli"], m["unread"], runner))
@@ -994,6 +1091,58 @@ class Hub:
         self._poke_runners()
         return {"ok": True}
 
+    def _record_wake(self, agent: str, source: str, msg_count: int = 1, team: str = "") -> Dict[str, Any]:
+        now = time.time()
+        if not team:
+            row = self.db.execute(
+                "SELECT m.team FROM members m JOIN teams t ON t.name=m.team WHERE m.agent=? AND t.status='active' "
+                "ORDER BY m.joined_at LIMIT 1", (agent,)).fetchone()
+            team = row[0] if row else ""
+        self.db.execute("INSERT INTO wake_events(ts, agent, team, source, msg_count) VALUES(?,?,?,?,?)",
+                        (now, agent, team, str(source or "unknown"), max(1, int(msg_count))))
+        self.last_real_wake[agent] = now
+        alerts: List[str] = []
+        since = now - 3600.0
+        if WAKE_ALERT_AGENT > 0:
+            n = int(self.db.execute("SELECT COUNT(*) FROM wake_events WHERE agent=? AND ts>?",
+                                    (agent, since)).fetchone()[0])
+            if n >= WAKE_ALERT_AGENT and now - self.alert_sent.get(("agent", agent), 0.0) >= WAKE_ALERT_COOLDOWN:
+                self.alert_sent[("agent", agent)] = now
+                msg = ("[youchat 唤醒频率告警] 成员 %s（%s）过去 1 小时真实唤醒达 %d 次（阈值 %d）。"
+                       "未自动停组，请用 `youchat wakes --summary` 排查。" % (agent, team or "-", n, WAKE_ALERT_AGENT))
+                alerts.append(msg)
+                self._system_notice(msg)
+        if team and WAKE_ALERT_TEAM > 0:
+            n = int(self.db.execute("SELECT COUNT(*) FROM wake_events WHERE team=? AND ts>?",
+                                    (team, since)).fetchone()[0])
+            if n >= WAKE_ALERT_TEAM and now - self.alert_sent.get(("team", team), 0.0) >= WAKE_ALERT_COOLDOWN:
+                self.alert_sent[("team", team)] = now
+                msg = ("[youchat 唤醒频率告警] 小组 %s 过去 1 小时真实唤醒达 %d 次（阈值 %d）。"
+                       "未自动停组，请用 `youchat wakes --summary` 排查。" % (team, n, WAKE_ALERT_TEAM))
+                alerts.append(msg)
+                self._system_notice(msg)
+        return {"ok": True, "agent": agent, "team": team, "source": source, "alerts": alerts}
+
+    def op_record_wake(self, conn: Conn, agent: str, source: str = "unknown",
+                       msg_count: int = 1, team: str = "") -> Dict[str, Any]:
+        return self._record_wake(agent, source, msg_count=msg_count, team=team)
+
+    def op_wake_summary(self, conn: Conn, hours: float = 1.0) -> Dict[str, Any]:
+        hrs = max(0.05, min(float(hours), 168.0))
+        since = time.time() - hrs * 3600.0
+        by_team = {r[0] or "(none)": int(r[1]) for r in self.db.execute(
+            "SELECT team, COUNT(*) FROM wake_events WHERE ts>? GROUP BY team ORDER BY COUNT(*) DESC", (since,))}
+        by_agent = [{"agent": r[0], "team": r[1], "wakes": int(r[2]), "msgs": int(r[3])} for r in self.db.execute(
+            "SELECT agent, team, COUNT(*), COALESCE(SUM(msg_count),0) FROM wake_events WHERE ts>? "
+            "GROUP BY agent, team ORDER BY COUNT(*) DESC", (since,))]
+        by_source = {r[0]: int(r[1]) for r in self.db.execute(
+            "SELECT source, COUNT(*) FROM wake_events WHERE ts>? GROUP BY source ORDER BY COUNT(*) DESC", (since,))}
+        deliv = {r[0]: int(r[1]) for r in self.db.execute(
+            "SELECT d.recipient, COUNT(*) FROM deliveries d JOIN messages m ON m.id=d.message_id "
+            "WHERE m.created_at>? AND d.held=0 GROUP BY d.recipient ORDER BY COUNT(*) DESC", (since,))}
+        return {"hours": hrs, "total_wakes": sum(by_source.values()), "by_team": by_team,
+                "by_agent": by_agent, "by_source": by_source, "waking_deliveries": deliv}
+
     def op_wakes(self, conn: Conn, limit: int = 20) -> List[Dict[str, Any]]:
         rows = self.db.execute("SELECT * FROM wakes ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         out = [dict(r) for r in rows]
@@ -1014,12 +1163,14 @@ class Hub:
                 c.kind == "codex" for c in self.online.get(agent, ())):
             raise ValueError("Codex member MCP identity is not online")
         claimed = []
+        now = time.time()
         self.db.execute("BEGIN IMMEDIATE")
         try:
             for mid in ids:
                 msg = self.db.execute(
                     "SELECT m.id,m.seq,m.sender,m.kind FROM messages m JOIN deliveries d ON m.id=d.message_id "
-                    "WHERE m.id=? AND d.recipient=? AND d.held=0 AND d.read_at IS NULL", (mid, agent)).fetchone()
+                    "WHERE m.id=? AND d.recipient=? AND d.held=0 AND d.wake_after<=? AND d.read_at IS NULL",
+                    (mid, agent, now)).fetchone()
                 if msg and self.db.execute("INSERT OR IGNORE INTO pty_notices VALUES(?,?)",
                                            (agent, mid)).rowcount:
                     claimed.append(dict(msg))
@@ -1027,6 +1178,8 @@ class Hub:
         except Exception:
             self.db.execute("ROLLBACK")
             raise
+        if claimed:
+            self._record_wake(agent, "pty", msg_count=len(claimed))
         return claimed
 
     async def op_watch(self, conn: Conn, agent: str, after_seq: int = 0, timeout: float = 50,
@@ -1060,22 +1213,27 @@ class Hub:
                         seq = conn.stale_hwm
                 else:
                     conn.stale_seq = None
+            now = time.time()
             rows = self.db.execute(
                 "SELECT m.* FROM deliveries d JOIN messages m ON m.id = d.message_id "
-                "WHERE d.recipient=? AND d.held=0 AND d.read_at IS NULL AND m.seq>? "
+                "WHERE d.recipient=? AND d.held=0 AND d.wake_after<=? AND d.read_at IS NULL AND m.seq>? "
                 "AND (?=0 OR NOT EXISTS (SELECT 1 FROM pty_notices p WHERE p.recipient=d.recipient "
                 "AND p.message_id=d.message_id)) ORDER BY m.seq LIMIT 50",
-                (agent, seq, int(pty))).fetchall()
+                (agent, now, seq, int(pty))).fetchall()
             out = [dict(r) for r in rows]
             if out and conn.stale_seq is not None:
                 conn.stale_hwm = max(conn.stale_hwm, max(int(m["seq"]) for m in out))
             return out
         msgs = fetch()
         if not msgs:
+            wait = max(0.0, min(float(timeout), MAX_WAIT))
+            earliest = self._earliest_wake_after(agent, time.time())
+            if earliest is not None:
+                wait = min(wait, max(0.05, earliest - time.time() + 0.05))
             fut: "asyncio.Future[None]" = asyncio.get_event_loop().create_future()
             self.waiters.setdefault(agent, set()).add(fut)
             try:
-                await asyncio.wait_for(fut, max(0.0, min(float(timeout), MAX_WAIT)))
+                await asyncio.wait_for(fut, wait)
             except asyncio.TimeoutError:
                 pass
             finally:
