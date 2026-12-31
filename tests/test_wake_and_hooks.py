@@ -132,6 +132,11 @@ class HookAndProtocolTests(unittest.TestCase):
             self.assertEqual(len(hits), 1)
             self.assertEqual((hits[0]["pid"], hits[0]["overlap"]), (111, ["101"]))
             self.assertEqual(ws.find_overlapping_watchers("HYBIRD-AGY-RUN", ["101"], ssh_host="other"), [])
+        with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True):
+            self.assertFalse(pty_wrap.should_wrap("claude", ["auth", "login"]))
+            self.assertFalse(pty_wrap.should_wrap("claude", ["auth", "status"]))
+            self.assertFalse(pty_wrap.should_wrap("claude", ["update"]))
+            self.assertTrue(pty_wrap.should_wrap("claude", ["--resume", "abc"]))
 
 
 if __name__ == "__main__":

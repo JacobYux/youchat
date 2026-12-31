@@ -34,6 +34,11 @@ from youchat.sessions import HOME, SESSION_ARG_RE, claude_running, codex_resume_
 
 HEAVY_KINDS = {"task", "handoff", "review_request", "review"}
 NON_INTERACTIVE_AGY = {"-p", "--print", "mcp", "--help", "-h", "--version", "-v"}
+NON_INTERACTIVE_CLAUDE_SUB = {
+    "accept-program", "agents", "attach", "auth", "auto-mode", "config", "doctor", "gateway",
+    "import", "install", "kill", "logs", "mcp", "plugin", "plugins", "purge", "respawn", "rm",
+    "setup-token", "stop", "ultrareview", "update", "upgrade",
+}
 NON_INTERACTIVE_CODEX_SUB = {"exec", "e", "mcp", "login", "logout", "completion", "help", "review", "cloud"}
 NON_INTERACTIVE_FLAGS = {"--help", "-h", "--version", "-V"}
 
@@ -82,8 +87,13 @@ def should_wrap(cli_kind: str, args: List[str]) -> bool:
         return False
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return False
-    if cli_kind in ("antigravity", "claude"):
+    if cli_kind == "antigravity":
         return not any(a in NON_INTERACTIVE_AGY or a.startswith("--output-format") for a in args)
+    if cli_kind == "claude":
+        if any(a in NON_INTERACTIVE_AGY or a.startswith("--output-format") for a in args):
+            return False
+        first_pos = next((a for a in args if not a.startswith("-")), "")
+        return first_pos not in NON_INTERACTIVE_CLAUDE_SUB
     if cli_kind == "codex":
         if any(a in NON_INTERACTIVE_FLAGS for a in args):
             return False
@@ -116,6 +126,7 @@ def _tail_lines(path: str, n: int = 20) -> List[str]:
 # Terminal output that changes nothing readable: OSC / DCS strings, CSI and other escapes, control characters, blanks.
 _INVISIBLE_RE = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P_^X][^\x1b]*\x1b\\|\x1b\[[0-?]*[ -/]*[@-~]"
                            rb"|\x1b[ -/]*[0-~]|[\x00-\x20\x7f]")
+CHANNEL_GRACE = 20.0  # s Claude's channel gets to deliver before the same messages are typed into the window
 AGY_STOPPED_AFTER = 15.0  # s without any visible change before a turn that ended in an error counts as over
 
 
@@ -283,6 +294,7 @@ def _watcher_loop(master_fd: int, proc: subprocess.Popen, cli_kind: str,
     watching = ("", "")
     last_seq = 0
     last_inject = 0.0
+    first_seen: Dict[str, float] = {}
     started_at = state.get("started_at") or time.time()
 
     while proc.poll() is None and not state["stop"]:
@@ -306,6 +318,14 @@ def _watcher_loop(master_fd: int, proc: subprocess.Popen, cli_kind: str,
             last_seq = 0
 
         now = time.time()
+        if cli_kind == "claude":
+            # The channel has already pushed these. Typing them as well costs a second turn, so the typed line is
+            # only the fallback for messages the channel left unread.
+            first_seen = {m["id"]: first_seen.get(m["id"], now) for m in msgs}
+            msgs = [m for m in msgs if now - first_seen[m["id"]] >= CHANNEL_GRACE]
+            if not msgs:
+                time.sleep(0.8)
+                continue
         if state["line_dirty"] and now - state["last_key"] > 45.0:
             state["line_dirty"] = False
         min_boot = 9.0 if cli_kind == "antigravity" else (6.0 if cli_kind == "claude" else 3.5)
